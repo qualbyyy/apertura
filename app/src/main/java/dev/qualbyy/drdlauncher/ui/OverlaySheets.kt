@@ -495,7 +495,7 @@ class OverlaySheetHost(
         }
 
         widgetsTab.addView(sheet.metroSectionLabel("экран виджетов · сетка", palette, appearance))
-        val colOpts = listOf(1, 2, 3)
+        val colOpts = listOf(1, 2, 3, 4)
         widgetsTab.addView(
             sheet.metroOptionStrip(
                 palette,
@@ -513,13 +513,13 @@ class OverlaySheetHost(
             sheet.metroSlider(
                 palette = palette,
                 appearance = appearance,
-                min = 88f,
+                min = 48f,
                 max = 220f,
                 initial = appearance.boardCardHeightDp.toFloat(),
                 tickStep = 12f,
                 valueFormatter = { "${it.toInt()} dp" }
             ) { h ->
-                appearance = appearance.copy(boardCardHeightDp = h.toInt().coerceIn(88, 220))
+                appearance = appearance.copy(boardCardHeightDp = h.toInt().coerceIn(48, 220))
                 store.saveAppearance(appearance)
                 onAppearanceChanged()
             }
@@ -1214,7 +1214,7 @@ class OverlaySheetHost(
             } else {
                 allApps.filter { SmartSearch.matchesApp(it.label, q) }
             }
-            filtered.take(100).forEach { app ->
+            filtered.forEach { app ->
                 val chosen = app.packageName in selectedPkgs
                 val rawLabel = if (chosen) "✓  ${app.label}" else app.label
                 listCol.addView(
@@ -1521,12 +1521,12 @@ class OverlaySheetHost(
 
         val spanSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val spans = WidgetSpan.entries
-        spanSection.addView(sheet.metroSectionLabel("размер в сетке (слоты)", palette, appearance))
+        spanSection.addView(sheet.metroSectionLabel("размер в сетке", palette, appearance))
         spanSection.addView(
             sheet.metroOptionStrip(
                 palette,
                 appearance,
-                spans.map { "${it.label} (${it.slotWeight})" },
+                spans.map { it.label },
                 spans.indexOf(selectedSpan).coerceAtLeast(0)
             ) { idx ->
                 selectedSpan = spans[idx]
@@ -1654,7 +1654,7 @@ class OverlaySheetHost(
                 val filtered = if (q.isEmpty()) installedApps else installedApps.filter {
                     SmartSearch.matchesApp(it.label, q) || it.packageName.contains(q, ignoreCase = true)
                 }
-                filtered.take(80).forEach { app ->
+                filtered.forEach { app ->
                     listCol.addView(sheet.metroRow(palette, appearance, app.label) {
                         selectedTapAppPackage = app.packageName
                         tapActionSubTv?.text = tapAppDisplayLabel(app.packageName)
@@ -1805,7 +1805,7 @@ class OverlaySheetHost(
                 } else {
                     installedApps.filter { SmartSearch.matchesApp(it.label, trim) }
                 }
-                filtered.take(100).forEach { app ->
+                filtered.forEach { app ->
                     val chosen = app.packageName in selectedAppGridPkgs
                     val rawLbl = if (chosen) "✓  ${app.label}" else app.label
                     lCol.addView(sheet.metroRow(palette, appearance, rawLbl) {

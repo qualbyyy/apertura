@@ -931,13 +931,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun takeMiniWidgetsWithinSlots(allWidgets: List<WidgetItem>, slotLimit: Int): List<WidgetItem> {
         val minis = allWidgets.filter { it.placement == WidgetPlacement.MINI }
+        val maxHalfSlots = slotLimit * 2
         val result = mutableListOf<WidgetItem>()
-        var usedSlots = 0
+        var usedHalfSlots = 0
         for (w in minis) {
-            val weight = w.span.slotWeight
-            if (result.isEmpty() || usedSlots + weight <= slotLimit) {
+            val weight = w.span.halfSlots
+            if (result.isEmpty() || usedHalfSlots + weight <= maxHalfSlots) {
                 result.add(w)
-                usedSlots += weight
+                usedHalfSlots += weight
             } else {
                 break
             }
@@ -1336,9 +1337,9 @@ class MainActivity : AppCompatActivity() {
         })
         root.setOnTouchListener { _, ev -> gestureDetector.onTouchEvent(ev) }
 
-        // Top area: 2-column Swiss grid with per-widget 1x1 / 2x1 / 1x2 / 2x2 spans
+        // Top area: fine-grained 4-column half-step grid (0.5x0.5 = 1x1 unit, 1x1 = 2x2 units, etc.)
         if (miniWidgets.isNotEmpty()) {
-            val cols = if (miniWidgets.size == 1 && miniWidgets.first().span == WidgetSpan.ONE_BY_ONE) 1 else 2
+            val cols = 4
             val grid = GridLayout(this).apply {
                 columnCount = cols
                 layoutParams = LinearLayout.LayoutParams(
@@ -1346,14 +1347,14 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
             }
-            val totalSlots = miniWidgets.sumOf { it.span.slotWeight }
+            val totalHalfSlots = miniWidgets.sumOf { it.span.halfSlots }
             val needsTallerCard = appearance.surfaceStyle != SurfaceStyle.BORDERLESS ||
                 miniWidgets.any { it.kind == WidgetKind.PHOTO || it.kind == WidgetKind.HTML_CUSTOM }
-            val cellHeight = when {
-                totalSlots >= 5 -> dp(if (needsTallerCard) 96 else 80)
-                else -> dp(if (needsTallerCard) 122 else 98)
+            val unitHeight = when {
+                totalHalfSlots >= 10 -> dp(if (needsTallerCard) 46 else 40)
+                else -> dp(if (needsTallerCard) 58 else 48)
             }
-            val gap = dp(5)
+            val gap = dp(4)
             val placements = packGridSlots(miniWidgets.map { it.span }, cols)
 
             miniWidgets.forEachIndexed { idx, item ->
@@ -1364,7 +1365,7 @@ class MainActivity : AppCompatActivity() {
                     GridLayout.spec(slot.col, slot.colSpan, slot.colSpan.toFloat())
                 ).apply {
                     width = 0
-                    height = cellHeight * slot.rowSpan + gap * 2 * (slot.rowSpan - 1)
+                    height = unitHeight * slot.rowSpan + gap * 2 * (slot.rowSpan - 1)
                     setMargins(gap, gap, gap, gap)
                 }
                 grid.addView(card, params)
@@ -1551,7 +1552,7 @@ class MainActivity : AppCompatActivity() {
                 true
             }
         }
-        val cols = appearance.boardColumns.coerceIn(1, 3).coerceAtMost(boardWidgets.size.coerceAtLeast(1))
+        val cols = (appearance.boardColumns.coerceIn(1, 4) * 2).coerceAtMost(8)
         val grid = GridLayout(this).apply {
             columnCount = cols
             layoutParams = LinearLayout.LayoutParams(
@@ -1559,7 +1560,7 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        val cellHeight = dp(appearance.boardCardHeightDp.coerceIn(88, 220))
+        val unitHeight = dp((appearance.boardCardHeightDp.coerceIn(48, 220) / 2).coerceAtLeast(28))
         val gap = dp(appearance.boardGapDp.coerceIn(0, 16))
         val placements = packGridSlots(boardWidgets.map { it.span }, cols)
 
@@ -1571,7 +1572,7 @@ class MainActivity : AppCompatActivity() {
                 GridLayout.spec(slot.col, slot.colSpan, slot.colSpan.toFloat())
             ).apply {
                 width = 0
-                height = cellHeight * slot.rowSpan + gap * 2 * (slot.rowSpan - 1)
+                height = unitHeight * slot.rowSpan + gap * 2 * (slot.rowSpan - 1)
                 setMargins(gap, gap, gap, gap)
             }
             grid.addView(card, params)

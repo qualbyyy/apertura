@@ -291,13 +291,13 @@ class WidgetLogicTest {
     @Test
     fun gridSlotPackingAndSystemWidgetRoundTrip() {
         val slots = MainActivity.packGridSlots(
-            listOf(WidgetSpan.ONE_BY_TWO, WidgetSpan.ONE_BY_ONE, WidgetSpan.ONE_BY_ONE, WidgetSpan.TWO_BY_ONE),
-            columns = 2
+            listOf(WidgetSpan.HALF_BY_HALF, WidgetSpan.HALF_BY_HALF, WidgetSpan.ONE_BY_ONE, WidgetSpan.TWO_BY_ONE),
+            columns = 4
         )
-        assertEquals(MainActivity.GridSlot(0, 0, 1, 2), slots[0])
+        assertEquals(MainActivity.GridSlot(0, 0, 1, 1), slots[0])
         assertEquals(MainActivity.GridSlot(0, 1, 1, 1), slots[1])
-        assertEquals(MainActivity.GridSlot(1, 1, 1, 1), slots[2])
-        assertEquals(MainActivity.GridSlot(2, 0, 2, 1), slots[3])
+        assertEquals(MainActivity.GridSlot(0, 2, 2, 2), slots[2])
+        assertEquals(MainActivity.GridSlot(2, 0, 4, 2), slots[3])
 
         val sysWidget = WidgetItem(
             id = "sys1",

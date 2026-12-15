@@ -167,11 +167,15 @@ data class AppearanceConfig(
     val language: AppLanguage = AppLanguage.SYSTEM
 )
 
-enum class WidgetSpan(val label: String, val colSpan: Int, val rowSpan: Int, val slotWeight: Int) {
-    ONE_BY_ONE("1×1", 1, 1, 1),
-    TWO_BY_ONE("2×1", 2, 1, 2),
-    ONE_BY_TWO("1×2", 1, 2, 2),
-    TWO_BY_TWO("2×2", 2, 2, 4)
+enum class WidgetSpan(val label: String, val colSpan: Int, val rowSpan: Int, val halfSlots: Int) {
+    HALF_BY_HALF("0.5×0.5", 1, 1, 1),
+    ONE_BY_HALF("1×0.5", 2, 1, 2),
+    ONE_BY_ONE("1×1", 2, 2, 2),
+    TWO_BY_ONE("2×1", 4, 2, 4),
+    ONE_BY_TWO("1×2", 2, 4, 4),
+    TWO_BY_TWO("2×2", 4, 4, 8);
+
+    val slotWeight: Int get() = (halfSlots + 1) / 2
 }
 
 enum class WidgetPlacement {

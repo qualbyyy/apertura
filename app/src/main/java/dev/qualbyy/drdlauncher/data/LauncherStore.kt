@@ -84,8 +84,8 @@ class LauncherStore(context: Context) {
             SchedulePreset.valueOf(prefs.getString("schedule_preset", SchedulePreset.STANDARD.name)!!)
         }.getOrDefault(SchedulePreset.STANDARD),
         miniWidgetLimit = prefs.getInt("mini_widget_limit", 6).coerceIn(2, 6),
-        boardColumns = prefs.getInt("board_columns", 2).coerceIn(1, 3),
-        boardCardHeightDp = prefs.getInt("board_card_height_dp", 124).coerceIn(88, 220),
+        boardColumns = prefs.getInt("board_columns", 2).coerceIn(1, 4),
+        boardCardHeightDp = prefs.getInt("board_card_height_dp", 124).coerceIn(48, 220),
         boardGapDp = prefs.getInt("board_gap_dp", 6).coerceIn(0, 16),
         showBoardAddButton = prefs.getBoolean("show_board_add_button", true),
         pinnedColumns = prefs.getInt("pinned_columns", 1).coerceIn(1, 2),
@@ -116,8 +116,8 @@ class LauncherStore(context: Context) {
             .putString("notification_badge_style", config.notificationBadgeStyle.name)
             .putString("schedule_preset", config.schedulePreset.name)
             .putInt("mini_widget_limit", config.miniWidgetLimit.coerceIn(2, 6))
-            .putInt("board_columns", config.boardColumns.coerceIn(1, 3))
-            .putInt("board_card_height_dp", config.boardCardHeightDp.coerceIn(88, 220))
+            .putInt("board_columns", config.boardColumns.coerceIn(1, 4))
+            .putInt("board_card_height_dp", config.boardCardHeightDp.coerceIn(48, 220))
             .putInt("board_gap_dp", config.boardGapDp.coerceIn(0, 16))
             .putBoolean("show_board_add_button", config.showBoardAddButton)
             .putInt("pinned_columns", config.pinnedColumns.coerceIn(1, 2))
@@ -672,8 +672,8 @@ class LauncherStore(context: Context) {
                 put("notificationBadgeStyle", appearance.notificationBadgeStyle.name)
                 put("schedulePreset", appearance.schedulePreset.name)
                 put("miniWidgetLimit", appearance.miniWidgetLimit.coerceIn(2, 6))
-                put("boardColumns", appearance.boardColumns.coerceIn(1, 3))
-                put("boardCardHeightDp", appearance.boardCardHeightDp.coerceIn(88, 220))
+                put("boardColumns", appearance.boardColumns.coerceIn(1, 4))
+                put("boardCardHeightDp", appearance.boardCardHeightDp.coerceIn(48, 220))
                 put("boardGapDp", appearance.boardGapDp.coerceIn(0, 16))
                 put("showBoardAddButton", appearance.showBoardAddButton)
                 put("pinnedColumns", appearance.pinnedColumns.coerceIn(1, 2))
@@ -719,8 +719,8 @@ class LauncherStore(context: Context) {
                 schedulePreset = runCatching { SchedulePreset.valueOf(appObj.optString("schedulePreset")) }
                     .getOrDefault(SchedulePreset.STANDARD),
                 miniWidgetLimit = appObj.optInt("miniWidgetLimit", 6).coerceIn(2, 6),
-                boardColumns = appObj.optInt("boardColumns", 2).coerceIn(1, 3),
-                boardCardHeightDp = appObj.optInt("boardCardHeightDp", 124).coerceIn(88, 220),
+                boardColumns = appObj.optInt("boardColumns", 2).coerceIn(1, 4),
+                boardCardHeightDp = appObj.optInt("boardCardHeightDp", 124).coerceIn(48, 220),
                 boardGapDp = appObj.optInt("boardGapDp", 6).coerceIn(0, 16),
                 showBoardAddButton = appObj.optBoolean("showBoardAddButton", true),
                 pinnedColumns = appObj.optInt("pinnedColumns", 1).coerceIn(1, 2),
