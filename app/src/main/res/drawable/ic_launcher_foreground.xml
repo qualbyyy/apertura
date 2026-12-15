@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist 4-blade architectural aperture mark in flat white -->
+    <path
+        android:fillColor="#F5F5F3"
+        android:pathData="M34,34 L62,34 L54,46 L34,46 Z" />
+    <path
+        android:fillColor="#F5F5F3"
+        android:pathData="M74,34 L74,62 L62,54 L62,34 Z" />
+    <path
+        android:fillColor="#F5F5F3"
+        android:pathData="M74,74 L46,74 L54,62 L74,62 Z" />
+    <path
+        android:fillColor="#F5F5F3"
+        android:pathData="M34,74 L34,46 L46,54 L46,74 Z" />
+</vector>
