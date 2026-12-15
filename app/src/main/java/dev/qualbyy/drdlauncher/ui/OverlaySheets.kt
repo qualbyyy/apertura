@@ -1177,6 +1177,61 @@ class OverlaySheetHost(
         )
     }
 
+    fun showAppGridSheet(
+        store: LauncherStore,
+        item: WidgetItem,
+        allApps: List<AppEntry>,
+        onLaunchApp: (AppEntry) -> Unit,
+        onEditWidget: () -> Unit
+    ) {
+        val appearance = store.getAppearance()
+        val palette = WallpaperThemeEngine.resolvePalette(context, store.getWallpaperConfig(), appearance)
+        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val pkgs = item.body.split(",").map { it.trim() }.filter { it.isNotBlank() }
+            .ifEmpty { store.getPinnedPackages() }
+        val aliases = store.getAppAliases()
+        val cached = store.getPinnedLabelCache()
+        val pm = context.packageManager
+
+        if (pkgs.isEmpty()) {
+            box.addView(TextView(context).apply {
+                text = "в папке пока нет приложений"
+                Ds.applyBody(this, appearance, palette.sheetInkMuted, 14f)
+                setPadding(0, dp(8), 0, dp(8))
+            })
+        } else {
+            pkgs.forEach { pkg ->
+                val resolved = allApps.firstOrNull { it.packageName == pkg }
+                val label = resolved?.label
+                    ?: aliases[pkg]
+                    ?: cached[pkg]
+                    ?: runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }
+                        .getOrDefault(pkg.substringAfterLast('.'))
+                box.addView(sheet.metroRow(palette, appearance, label) {
+                    dismiss()
+                    onLaunchApp(resolved ?: AppEntry(label, pkg, ""))
+                }.also { row ->
+                    if (resolved?.isWorkProfile == true) {
+                        (row.getChildAt(0) as? TextView)?.text = Ds.withWorkBadge(context, label, palette.sheetInk)
+                    }
+                })
+            }
+        }
+
+        sheet.presentPanel(
+            kicker = "ПАПКА",
+            title = item.title.ifBlank { "папка" },
+            palette = palette,
+            appearance = appearance,
+            content = box,
+            footerActions = listOf(
+                "настроить" to {
+                    onEditWidget()
+                }
+            )
+        )
+    }
+
     fun showFolderEditorSheet(
         store: LauncherStore,
         existing: AppFolder?,

@@ -31,6 +31,7 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -373,6 +374,15 @@ class MainActivity : AppCompatActivity() {
             onWidgetGenerated = { rebuildPages(jumpToLast = true) },
             onOpenSettings = { openSettings() },
             onOpenAi = { openAiPage() },
+            onOpenAppGrid = { item ->
+                sheetHost.showAppGridSheet(
+                    store = store,
+                    item = item,
+                    allApps = allApps,
+                    onLaunchApp = { app -> appRepo.launch(app.packageName, app.activityName, app.userSerial) },
+                    onEditWidget = { openWidgetStudio(item) }
+                )
+            },
             appWidgetHost = appWidgetHost,
             appWidgetManager = appWidgetManager,
             onJsPromptRequest = { title, def, cb ->
@@ -503,7 +513,11 @@ class MainActivity : AppCompatActivity() {
                     ev.rawY < screenH - bottomDeadZone
                 val drawerSafeArea = ev.rawX in sideDeadZone..(screenW - scrubberDeadZone) &&
                     ev.rawY < screenH - bottomDeadZone
-                trackingHomeGesture = !drawerOpen && viewPager.currentItem == 0 && safeArea
+                val overScrollableHomeList = !drawerOpen &&
+                    viewPager.currentItem == 0 &&
+                    cachedScrollDirection == ScrollDirection.HORIZONTAL &&
+                    findScrollableViewUnder(viewPager, ev.rawX, ev.rawY) != null
+                trackingHomeGesture = !drawerOpen && viewPager.currentItem == 0 && safeArea && !overScrollableHomeList
                 trackingDrawerClose = drawerOpen && !appListView.canScrollVertically(-1) && drawerSafeArea
             }
             MotionEvent.ACTION_MOVE -> {
@@ -585,6 +599,30 @@ class MainActivity : AppCompatActivity() {
         val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
         super.dispatchTouchEvent(cancel)
         cancel.recycle()
+    }
+
+    private val hitLocation = IntArray(2)
+    private fun findScrollableViewUnder(view: View, rawX: Float, rawY: Float): View? {
+        if (view.visibility != View.VISIBLE) return null
+        view.getLocationOnScreen(hitLocation)
+        val left = hitLocation[0].toFloat()
+        val top = hitLocation[1].toFloat()
+        if (rawX < left || rawX > left + view.width || rawY < top || rawY > top + view.height) {
+            return null
+        }
+        if (view is ViewGroup) {
+            for (i in view.childCount - 1 downTo 0) {
+                val found = findScrollableViewUnder(view.getChildAt(i), rawX, rawY)
+                if (found != null) return found
+            }
+        }
+        if (view !== viewPager && view.parent !is ViewPager2 &&
+            (view is ScrollView || view is RecyclerView || view is android.webkit.WebView || view is android.widget.AbsListView) &&
+            (view.canScrollVertically(1) || view.canScrollVertically(-1))
+        ) {
+            return view
+        }
+        return null
     }
 
     override fun onDestroy() {
@@ -1514,10 +1552,42 @@ class MainActivity : AppCompatActivity() {
         }
 
         val maxPinnedHeight = (resources.displayMetrics.heightPixels * 0.48f).toInt()
+        val pinnedTouchSlop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
         val pinnedScroll = object : ScrollView(this) {
+            private var downX = 0f
+            private var downY = 0f
+
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val capped = MeasureSpec.makeMeasureSpec(maxPinnedHeight, MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, capped)
+            }
+
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                val canScroll = canScrollVertically(1) || canScrollVertically(-1)
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.x
+                        downY = ev.y
+                        if (canScroll) {
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = abs(ev.x - downX)
+                        val dy = ev.y - downY
+                        val absDy = abs(dy)
+                        if (dx > pinnedTouchSlop && dx > absDy * 1.2f) {
+                            parent?.requestDisallowInterceptTouchEvent(false)
+                        } else if (absDy > pinnedTouchSlop && canScroll) {
+                            val dir = if (dy < 0f) 1 else -1
+                            parent?.requestDisallowInterceptTouchEvent(canScrollVertically(dir))
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                return super.dispatchTouchEvent(ev)
             }
         }.apply {
             isVerticalScrollBarEnabled = false
@@ -1534,9 +1604,42 @@ class MainActivity : AppCompatActivity() {
         appearance: AppearanceConfig,
         palette: ResolvedPalette
     ): View {
-        val scroll = ScrollView(this).apply {
+        val boardTouchSlop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+        val scroll = object : ScrollView(this) {
+            private var downX = 0f
+            private var downY = 0f
+
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                val canScroll = canScrollVertically(1) || canScrollVertically(-1)
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.x
+                        downY = ev.y
+                        if (canScroll) {
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = abs(ev.x - downX)
+                        val dy = ev.y - downY
+                        val absDy = abs(dy)
+                        if (dx > boardTouchSlop && dx > absDy * 1.2f) {
+                            parent?.requestDisallowInterceptTouchEvent(false)
+                        } else if (absDy > boardTouchSlop && canScroll) {
+                            val dir = if (dy < 0f) 1 else -1
+                            parent?.requestDisallowInterceptTouchEvent(canScrollVertically(dir))
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            isFillViewport = true
             setBackgroundColor(Color.TRANSPARENT)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,

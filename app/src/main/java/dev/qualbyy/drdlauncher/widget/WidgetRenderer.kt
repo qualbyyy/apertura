@@ -23,6 +23,7 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.webkit.JsPromptResult
@@ -78,6 +79,7 @@ class WidgetRenderer(
     private val onWidgetGenerated: (WidgetItem) -> Unit,
     private val onOpenSettings: () -> Unit,
     private val onOpenAi: () -> Unit = {},
+    private val onOpenAppGrid: (WidgetItem) -> Unit = {},
     private val appWidgetHost: AppWidgetHost? = null,
     private val appWidgetManager: AppWidgetManager? = null,
     private val onJsPromptRequest: ((title: String, defaultValue: String, onResult: (String?) -> Unit) -> Unit)? = null
@@ -666,10 +668,16 @@ class WidgetRenderer(
             }
         } else {
             frame.addView(TextView(context).apply {
-                text = "удерживай — выбери фото"
+                text = "тапни — выбери фото"
                 Ds.applyLabel(this, appearance, palette.inkMuted, if (isMini) 12f else 15f)
                 gravity = Gravity.CENTER
             }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            if (!isPreview) {
+                frame.setOnClickListener {
+                    Haptics.tick(it)
+                    onEditWidget(item)
+                }
+            }
         }
 
         val caption = item.body.ifBlank { if (!isMini) item.title else "" }
@@ -1034,7 +1042,39 @@ class WidgetRenderer(
         })
         root.addView(header)
 
-        val scroll = ScrollView(context).apply {
+        val chatTouchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        val scroll = object : ScrollView(context) {
+            private var downX = 0f
+            private var downY = 0f
+
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                val canScroll = canScrollVertically(1) || canScrollVertically(-1)
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.x
+                        downY = ev.y
+                        if (canScroll) {
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = kotlin.math.abs(ev.x - downX)
+                        val dy = ev.y - downY
+                        val absDy = kotlin.math.abs(dy)
+                        if (dx > chatTouchSlop && dx > absDy * 1.2f) {
+                            parent?.requestDisallowInterceptTouchEvent(false)
+                        } else if (absDy > chatTouchSlop && canScroll) {
+                            val dir = if (dy < 0f) 1 else -1
+                            parent?.requestDisallowInterceptTouchEvent(canScrollVertically(dir))
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
             isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
                 .apply { topMargin = dp(12); bottomMargin = dp(12) }
@@ -1398,14 +1438,21 @@ class WidgetRenderer(
         }
 
         frame.addView(TextView(context).apply {
-            text = if (item.appWidgetId >= 0) item.title.ifBlank { "системный виджет" } else "выбери системный виджет"
+            text = if (item.appWidgetId >= 0) item.title.ifBlank { "системный виджет" } else "тапни — выбери системный виджет"
             Ds.applyLabel(this, appearance, palette.inkMuted, if (isCompact) 12f else 15f)
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(12), dp(12), dp(12))
         }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        if (!isPreview) {
+            frame.setOnClickListener {
+                Haptics.tick(it)
+                onEditWidget(item)
+            }
+        }
         return frame
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun buildAppGrid(
         item: WidgetItem,
         isCompact: Boolean,
@@ -1428,9 +1475,44 @@ class WidgetRenderer(
             }
         }
 
-        val scroll = ScrollView(context).apply {
+        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        val scroll = object : ScrollView(context) {
+            private var downX = 0f
+            private var downY = 0f
+
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (!isPreview) {
+                    val canScroll = canScrollVertically(1) || canScrollVertically(-1)
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downX = ev.x
+                            downY = ev.y
+                            if (canScroll) {
+                                parent?.requestDisallowInterceptTouchEvent(true)
+                            }
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val dx = kotlin.math.abs(ev.x - downX)
+                            val dy = ev.y - downY
+                            val absDy = kotlin.math.abs(dy)
+                            if (dx > touchSlop && dx > absDy * 1.2f) {
+                                parent?.requestDisallowInterceptTouchEvent(false)
+                            } else if (absDy > touchSlop) {
+                                val dir = if (dy < 0f) 1 else -1
+                                parent?.requestDisallowInterceptTouchEvent(canScrollVertically(dir))
+                            }
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            parent?.requestDisallowInterceptTouchEvent(false)
+                        }
+                    }
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            isFillViewport = true
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -1446,17 +1528,55 @@ class WidgetRenderer(
             } else {
                 setPadding(dp(24), safeTopPx + dp(20), dp(24), safeBottomPx + dp(28))
             }
+            if (!isPreview) {
+                setOnClickListener {
+                    Haptics.tick(it)
+                    if (pkgs.isEmpty()) onEditWidget(item) else onOpenAppGrid(item)
+                }
+                setOnLongClickListener {
+                    Haptics.longPress(it)
+                    onEditWidget(item)
+                    true
+                }
+            }
         }
+
+        val folderTitle = item.title.trim().ifBlank { "папка" }
+        col.addView(TextView(context).apply {
+            text = "$folderTitle  /${pkgs.size}"
+            Ds.applyMicro(this, appearance, palette.inkMuted)
+            textSize = (if (isCompact) 10.5f else 12f) * scale.coerceIn(0.75f, 1.4f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL or hGrav
+            setPadding(0, 0, 0, dp(if (isCompact) 6 else 10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            applyAdaptiveShadow(appearance, palette)
+            if (!isPreview) {
+                setOnClickListener {
+                    Haptics.tick(it)
+                    if (pkgs.isEmpty()) onEditWidget(item) else onOpenAppGrid(item)
+                }
+                setOnLongClickListener {
+                    Haptics.longPress(it)
+                    onEditWidget(item)
+                    true
+                }
+            }
+        })
 
         if (pkgs.isEmpty()) {
             col.addView(TextView(context).apply {
-                text = "удерживай — выбери приложения"
+                text = "тапни — выбери приложения"
                 Ds.applyBody(this, appearance, palette.inkMuted, 14f)
                 gravity = hGrav
             })
         } else {
             val pm = context.packageManager
-            val limit = if (isCompact) 4 else if (isPreview) 5 else 40
+            val limit = if (isPreview) 5 else pkgs.size
             pkgs.take(limit).forEach { pkg ->
                 val label = aliases[pkg]
                     ?: cached[pkg]
@@ -1469,7 +1589,7 @@ class WidgetRenderer(
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     gravity = Gravity.CENTER_VERTICAL or hGrav
-                    minHeight = dp(if (isCompact) 32 else Ds.TOUCH_MIN_DP)
+                    minHeight = dp(if (isCompact) 34 else Ds.TOUCH_MIN_DP)
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1479,6 +1599,11 @@ class WidgetRenderer(
                         setOnClickListener {
                             Haptics.tick(it)
                             appRepo.launch(pkg)
+                        }
+                        setOnLongClickListener {
+                            Haptics.longPress(it)
+                            onEditWidget(item)
+                            true
                         }
                     }
                 })
