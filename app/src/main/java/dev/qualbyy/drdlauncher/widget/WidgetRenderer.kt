@@ -13,10 +13,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.CountDownTimer
 import android.provider.AlarmClock
 import android.provider.Settings
+import android.speech.RecognizerIntent
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.GestureDetector
@@ -33,34 +36,46 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.GridLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.DrawableCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.TextViewCompat
+import dev.qualbyy.drdlauncher.R
 import dev.qualbyy.drdlauncher.data.AiClient
 import dev.qualbyy.drdlauncher.data.AperturaNotificationService
+import dev.qualbyy.drdlauncher.data.AppEntry
 import dev.qualbyy.drdlauncher.data.AppRepository
 import dev.qualbyy.drdlauncher.data.AppearanceConfig
+import dev.qualbyy.drdlauncher.data.BatteryFillSide
 import dev.qualbyy.drdlauncher.data.ChatMessage
+import dev.qualbyy.drdlauncher.data.FolderPreviewMode
 import dev.qualbyy.drdlauncher.data.LauncherStore
 import dev.qualbyy.drdlauncher.data.SurfaceStyle
 import dev.qualbyy.drdlauncher.data.TimerState
+import dev.qualbyy.drdlauncher.data.WeatherRepository
+import dev.qualbyy.drdlauncher.data.WeatherSnapshot
 import dev.qualbyy.drdlauncher.data.WidgetAlign
 import dev.qualbyy.drdlauncher.data.WidgetItem
 import dev.qualbyy.drdlauncher.data.WidgetKind
 import dev.qualbyy.drdlauncher.data.WidgetPlacement
 import dev.qualbyy.drdlauncher.ui.AiProviderIconDrawable
+import dev.qualbyy.drdlauncher.ui.AppIconManager
 import dev.qualbyy.drdlauncher.ui.Ds
 import dev.qualbyy.drdlauncher.ui.Haptics
+import dev.qualbyy.drdlauncher.ui.L10n
 import dev.qualbyy.drdlauncher.ui.ResolvedPalette
 import dev.qualbyy.drdlauncher.ui.WallpaperThemeEngine
 import dev.qualbyy.drdlauncher.ui.attachSpringPress
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -82,7 +97,10 @@ class WidgetRenderer(
     private val onOpenAppGrid: (WidgetItem) -> Unit = {},
     private val appWidgetHost: AppWidgetHost? = null,
     private val appWidgetManager: AppWidgetManager? = null,
-    private val onJsPromptRequest: ((title: String, defaultValue: String, onResult: (String?) -> Unit) -> Unit)? = null
+    private val onJsPromptRequest: ((title: String, defaultValue: String, onResult: (String?) -> Unit) -> Unit)? = null,
+    private val iconManager: AppIconManager? = null,
+    private val weatherRepo: WeatherRepository? = null,
+    private val onLongPressCompactWidget: ((WidgetItem) -> Unit)? = null
 ) {
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Int): Int = (v * density).toInt()
@@ -122,6 +140,8 @@ class WidgetRenderer(
             WidgetKind.HTML_CUSTOM -> buildHtmlWidget(item, isCompact, isPreview, appearance, palette)
             WidgetKind.SYSTEM_WIDGET -> buildSystemWidget(item, isCompact, isPreview, appearance, palette)
             WidgetKind.APP_GRID -> buildAppGrid(item, isCompact, isPreview, appearance, palette)
+            WidgetKind.GOOGLE_SEARCH -> buildGoogleSearch(item, isCompact, isPreview, appearance, palette)
+            WidgetKind.WEATHER -> buildWeather(item, isCompact, isPreview, appearance, palette)
         }.also { view ->
             if (!isPreview) {
                 if (isCompact) {
@@ -129,7 +149,11 @@ class WidgetRenderer(
                 }
                 view.setOnLongClickListener {
                     Haptics.longPress(it)
-                    onEditWidget(item)
+                    if (isCompact && onLongPressCompactWidget != null) {
+                        onLongPressCompactWidget.invoke(item)
+                    } else {
+                        onEditWidget(item)
+                    }
                     true
                 }
             }
@@ -291,13 +315,14 @@ class WidgetRenderer(
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             applyAdaptiveShadow(appearance, palette)
         }
+        val loc = L10n.locale()
         val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
-        val dateFmt = SimpleDateFormat(if (isMini) "EEE, d MMM" else "EEEE, d MMMM", Locale("ru"))
+        val dateFmt = SimpleDateFormat(if (isMini) "EEE, d MMM" else "EEEE, d MMMM", loc)
 
         fun updateNow() {
             val now = Date()
             timeView.text = timeFmt.format(now)
-            dateView.text = dateFmt.format(now).lowercase(Locale("ru"))
+            dateView.text = dateFmt.format(now).lowercase(loc)
         }
         updateNow()
 
@@ -356,23 +381,38 @@ class WidgetRenderer(
         val scale = item.scale.coerceIn(0.50f, 2.20f)
         val hGrav = horizontalGravity(item.align)
 
-        // Full-height translucent 0dp charge rectangle anchored to the right (right-to-left fill)
+        // Full-bleed translucent 0dp charge rectangle anchored to chosen side (LEFT / RIGHT / TOP / BOTTOM)
+        val isVerticalFill = item.batteryFillSide == BatteryFillSide.TOP || item.batteryFillSide == BatteryFillSide.BOTTOM
+        val fillFirst = item.batteryFillSide == BatteryFillSide.LEFT || item.batteryFillSide == BatteryFillSide.TOP
         val bgTrack = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = if (isVerticalFill) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        val bgEmptyLeft = View(context).apply {
+        val bgEmpty = View(context).apply {
             setBackgroundColor(Color.TRANSPARENT)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 100f)
+            layoutParams = if (isVerticalFill) {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 100f)
+            } else {
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 100f)
+            }
         }
-        val bgFillRight = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0f)
+        val bgFill = View(context).apply {
+            layoutParams = if (isVerticalFill) {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 0f)
+            } else {
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0f)
+            }
         }
-        bgTrack.addView(bgEmptyLeft)
-        bgTrack.addView(bgFillRight)
+        if (fillFirst) {
+            bgTrack.addView(bgFill)
+            bgTrack.addView(bgEmpty)
+        } else {
+            bgTrack.addView(bgEmpty)
+            bgTrack.addView(bgFill)
+        }
         root.addView(bgTrack, 0)
 
         val pctView = TextView(context).apply {
@@ -401,12 +441,12 @@ class WidgetRenderer(
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
                 status == BatteryManager.BATTERY_STATUS_FULL
             pctView.text = "$pct%"
-            stateView.text = if (charging) "зарядка" else "батарея"
-            bgFillRight.setBackgroundColor(
+            stateView.text = if (charging) L10n.charging else L10n.battery
+            bgFill.setBackgroundColor(
                 if (charging) withAlpha(palette.accent, 0.22f) else withAlpha(palette.inkPrimary, 0.14f)
             )
-            (bgEmptyLeft.layoutParams as LinearLayout.LayoutParams).weight = (100 - pct).toFloat()
-            (bgFillRight.layoutParams as LinearLayout.LayoutParams).weight = pct.toFloat()
+            (bgEmpty.layoutParams as LinearLayout.LayoutParams).weight = (100 - pct).toFloat()
+            (bgFill.layoutParams as LinearLayout.LayoutParams).weight = pct.toFloat()
             bgTrack.requestLayout()
         }
         updateFromIntent(context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)))
@@ -804,10 +844,10 @@ class WidgetRenderer(
                 palette.inkPrimary,
                 (if (isMini) 15f else if (isPreview) 17f else 22f) * scale.coerceIn(0.70f, 1.60f)
             )
-            minimumWidth = dp(if (isMini) 34 else 48)
-            minimumHeight = dp(if (isMini) 34 else 48)
+            minimumWidth = dp(if (isMini) 44 else 48)
+            minimumHeight = dp(if (isMini) 44 else 48)
             gravity = Gravity.CENTER_VERTICAL or hGrav
-            setPadding(0, 0, if (isLast) 0 else dp(if (isMini) 12 else 20), 0)
+            setPadding(0, 0, if (isLast) 0 else dp(if (isMini) 10 else 20), 0)
             applyAdaptiveShadow(appearance, palette)
             if (!isPreview) {
                 setOnClickListener {
@@ -834,15 +874,19 @@ class WidgetRenderer(
             nextBtn.setTextColor(primaryInk)
         }
 
+        fun openMediaTarget(v: View) {
+            Haptics.tick(v)
+            if (item.tapAppPackage.isNotBlank() && launchCustomTapApp(item)) return
+            val activePkg = AperturaNotificationService.mediaState.packageName
+            if (activePkg.isNotBlank() && appRepo.launch(activePkg)) return
+            AperturaNotificationService.openActiveMediaApp(context)
+        }
+
         fun bindDefaultTap() {
-            if (!isPreview && item.tapAppPackage.isNotBlank()) {
-                outer.setOnClickListener {
-                    Haptics.tick(it)
-                    launchCustomTapApp(item)
-                }
-            } else {
-                outer.setOnClickListener(null)
-            }
+            if (isPreview) return
+            outer.setOnClickListener { openMediaTarget(it) }
+            titleView.setOnClickListener { openMediaTarget(it) }
+            artistView.setOnClickListener { openMediaTarget(it) }
         }
 
         fun renderMedia() {
@@ -883,8 +927,8 @@ class WidgetRenderer(
                     controlsRow.visibility = View.VISIBLE
                 }
                 !enabled -> {
-                    titleView.text = "доступ к плееру"
-                    artistView.text = "тапни — разрешить уведомления"
+                    titleView.text = L10n.mediaAccessTitle
+                    artistView.text = L10n.mediaAccessHint
                     controlsRow.visibility = View.GONE
                     outer.setOnClickListener {
                         Haptics.tick(it)
@@ -897,8 +941,8 @@ class WidgetRenderer(
                     }
                 }
                 !m.hasSession -> {
-                    titleView.text = "тишина"
-                    artistView.text = "включи музыку в плеере"
+                    titleView.text = L10n.mediaSilence
+                    artistView.text = L10n.mediaHint
                     playBtn.text = "▶"
                     playBtn.setTextColor(palette.inkPrimary)
                     controlsRow.visibility = View.VISIBLE
@@ -1085,7 +1129,10 @@ class WidgetRenderer(
         scroll.addView(messagesBox)
         root.addView(scroll)
 
+        var animateLastReply = false
+        var typingJob: kotlinx.coroutines.Job? = null
         fun renderMessages(thinking: Boolean = false) {
+            typingJob?.cancel()
             messagesBox.removeAllViews()
             if (aiChatHistory.isEmpty() && !thinking) {
                 messagesBox.addView(TextView(context).apply {
@@ -1094,10 +1141,12 @@ class WidgetRenderer(
                 })
                 return
             }
-            aiChatHistory.forEach { msg ->
+            val lastIdx = aiChatHistory.lastIndex
+            aiChatHistory.forEachIndexed { idx, msg ->
                 val isUser = msg.role == "user"
+                val shouldAnimate = animateLastReply && !isUser && idx == lastIdx
                 val tv = TextView(context).apply {
-                    text = if (isUser) "→ ${msg.content}" else msg.content
+                    text = if (isUser) "→ ${msg.content}" else if (shouldAnimate) "" else msg.content
                     Ds.applyBody(
                         this,
                         appearance,
@@ -1110,11 +1159,29 @@ class WidgetRenderer(
                             Haptics.tick(it)
                             val cm = context.getSystemService(ClipboardManager::class.java)
                             cm?.setPrimaryClip(ClipData.newPlainText("Apertura AI", msg.content))
-                            Toast.makeText(context, "скопировано", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, L10n.copied, Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
                 messagesBox.addView(tv)
+                if (shouldAnimate) {
+                    animateLastReply = false
+                    val full = msg.content
+                    typingJob = scope.launch(Dispatchers.Main) {
+                        val step = when {
+                            full.length > 400 -> 6
+                            full.length > 160 -> 3
+                            else -> 2
+                        }
+                        var pos = 0
+                        while (pos < full.length) {
+                            pos = (pos + step).coerceAtMost(full.length)
+                            tv.text = full.substring(0, pos)
+                            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                            delay(14L)
+                        }
+                    }
+                }
             }
             if (thinking) {
                 messagesBox.addView(TextView(context).apply {
@@ -1196,12 +1263,13 @@ class WidgetRenderer(
             scope.launch(Dispatchers.Main) {
                 val cfg = withContext(Dispatchers.IO) { store.getAiConfig() }
                 val res = aiClient.chat(cfg, aiChatHistory.takeLast(12))
-                val reply = res.getOrElse { "ошибка: ${it.message}" }
+                val reply = res.getOrElse { it.message ?: L10n.aiNoNetwork }
                 aiChatHistory.add(ChatMessage("assistant", reply))
                 if (aiChatHistory.size > 40) {
                     aiChatHistory.subList(0, aiChatHistory.size - 40).clear()
                 }
                 setBusy(false)
+                animateLastReply = true
                 renderMessages()
             }
         }
@@ -1246,11 +1314,13 @@ class WidgetRenderer(
                         htmlCode = html
                     )
                     store.upsertWidget(created)
-                    aiChatHistory.add(ChatMessage("assistant", "готово — виджет «${created.title}» добавлен."))
+                    Haptics.confirm(root)
+                    aiChatHistory.add(ChatMessage("assistant", "✓ «${created.title}»"))
                     renderMessages()
+                    Toast.makeText(context, L10n.aiWidgetReady, Toast.LENGTH_LONG).show()
                     onWidgetGenerated(created)
                 }.onFailure { err ->
-                    aiChatHistory.add(ChatMessage("assistant", "ошибка генерации: ${err.message}"))
+                    aiChatHistory.add(ChatMessage("assistant", err.message ?: L10n.aiNoNetwork))
                     renderMessages()
                 }
             }
@@ -1462,12 +1532,45 @@ class WidgetRenderer(
     ): View {
         val scale = item.scale.coerceIn(0.50f, 2.20f)
         val hGrav = horizontalGravity(item.align)
-        val pkgs = item.body.split(",").map { it.trim() }.filter { it.isNotBlank() }
+        val keys = item.body.split(",").map { it.trim() }.filter { it.isNotBlank() }
             .ifEmpty { store.getPinnedPackages() }
         val aliases = store.getAppAliases()
         val cached = store.getPinnedLabelCache()
+        val shortcuts = store.getPinnedShortcuts()
+        val iconTint = if (appearance.appIconUseAccent) palette.accent else palette.inkPrimary
+
+        val resolvedEntries: List<AppEntry> = keys.map { rawKey ->
+            if (rawKey.startsWith("shortcut:")) {
+                val sc = shortcuts.firstOrNull { it.key == rawKey }
+                AppEntry(
+                    label = sc?.label ?: rawKey.substringAfterLast(':'),
+                    packageName = sc?.packageName ?: "",
+                    activityName = "",
+                    userSerial = sc?.userSerial ?: 0L,
+                    isWorkProfile = (sc?.userSerial ?: 0L) != 0L,
+                    shortcutId = sc?.id ?: ""
+                )
+            } else {
+                val (pkg, serial) = AppEntry.parseKey(rawKey)
+                val label = aliases[rawKey]
+                    ?: aliases[pkg]
+                    ?: cached[rawKey]
+                    ?: cached[pkg]
+                    ?: appRepo.resolveLabel(pkg, serial)
+                    ?: pkg.substringAfterLast('.')
+                AppEntry(
+                    label = label,
+                    packageName = pkg,
+                    activityName = "",
+                    userSerial = serial,
+                    isWorkProfile = serial != 0L
+                )
+            }
+        }
 
         val root = FrameLayout(context).apply {
+            clipChildren = true
+            clipToPadding = true
             if (isCompact) {
                 Ds.applySurface(this, appearance.surfaceStyle, palette, Ds.RADIUS_CARD_DP)
             } else {
@@ -1475,49 +1578,48 @@ class WidgetRenderer(
             }
         }
 
-        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
-        val scroll = object : ScrollView(context) {
-            private var downX = 0f
-            private var downY = 0f
-
-            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-                if (!isPreview) {
-                    val canScroll = canScrollVertically(1) || canScrollVertically(-1)
-                    when (ev.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            downX = ev.x
-                            downY = ev.y
-                            if (canScroll) {
-                                parent?.requestDisallowInterceptTouchEvent(true)
-                            }
-                        }
-                        MotionEvent.ACTION_MOVE -> {
-                            val dx = kotlin.math.abs(ev.x - downX)
-                            val dy = ev.y - downY
-                            val absDy = kotlin.math.abs(dy)
-                            if (dx > touchSlop && dx > absDy * 1.2f) {
-                                parent?.requestDisallowInterceptTouchEvent(false)
-                            } else if (absDy > touchSlop) {
-                                val dir = if (dy < 0f) 1 else -1
-                                parent?.requestDisallowInterceptTouchEvent(canScrollVertically(dir))
-                            }
-                        }
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            parent?.requestDisallowInterceptTouchEvent(false)
-                        }
-                    }
-                }
-                return super.dispatchTouchEvent(ev)
-            }
-        }.apply {
-            isVerticalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            isFillViewport = true
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+        fun openFolderOrEdit(v: View) {
+            Haptics.tick(v)
+            if (resolvedEntries.isEmpty()) onEditWidget(item) else onOpenAppGrid(item)
         }
+
+        // Compact header-only expandable folder mode (ideal for 1x1..2x2 tiles)
+        if (isCompact && item.folderExpandable && item.folderPreviewMode == FolderPreviewMode.COMPACT_HEADER) {
+            val inner = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = hGrav
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            inner.addView(TextView(context).apply {
+                text = item.title.trim().ifBlank { "папка" }
+                Ds.applyTitle(this, appearance, palette.inkPrimary, 17f * scale.coerceIn(0.75f, 1.5f))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = hGrav
+                applyAdaptiveShadow(appearance, palette)
+            })
+            inner.addView(TextView(context).apply {
+                text = "/${resolvedEntries.size}  ↗"
+                Ds.applyMicro(this, appearance, palette.inkMuted)
+                textSize = 11f * scale.coerceIn(0.75f, 1.4f)
+                gravity = hGrav
+                setPadding(0, dp(4), 0, 0)
+                applyAdaptiveShadow(appearance, palette)
+            })
+            root.addView(
+                inner,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    alignGravity(item.align)
+                )
+            )
+            if (!isPreview) {
+                root.setOnClickListener { openFolderOrEdit(it) }
+            }
+            return root
+        }
+
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = hGrav
@@ -1529,10 +1631,7 @@ class WidgetRenderer(
                 setPadding(dp(24), safeTopPx + dp(20), dp(24), safeBottomPx + dp(28))
             }
             if (!isPreview) {
-                setOnClickListener {
-                    Haptics.tick(it)
-                    if (pkgs.isEmpty()) onEditWidget(item) else onOpenAppGrid(item)
-                }
+                setOnClickListener { openFolderOrEdit(it) }
                 setOnLongClickListener {
                     Haptics.longPress(it)
                     onEditWidget(item)
@@ -1543,7 +1642,7 @@ class WidgetRenderer(
 
         val folderTitle = item.title.trim().ifBlank { "папка" }
         col.addView(TextView(context).apply {
-            text = "$folderTitle  /${pkgs.size}"
+            text = if (isCompact && item.folderExpandable) "$folderTitle  /${resolvedEntries.size}  ↗" else "$folderTitle  /${resolvedEntries.size}"
             Ds.applyMicro(this, appearance, palette.inkMuted)
             textSize = (if (isCompact) 10.5f else 12f) * scale.coerceIn(0.75f, 1.4f)
             maxLines = 1
@@ -1556,10 +1655,7 @@ class WidgetRenderer(
             )
             applyAdaptiveShadow(appearance, palette)
             if (!isPreview) {
-                setOnClickListener {
-                    Haptics.tick(it)
-                    if (pkgs.isEmpty()) onEditWidget(item) else onOpenAppGrid(item)
-                }
+                setOnClickListener { openFolderOrEdit(it) }
                 setOnLongClickListener {
                     Haptics.longPress(it)
                     onEditWidget(item)
@@ -1568,49 +1664,482 @@ class WidgetRenderer(
             }
         })
 
-        if (pkgs.isEmpty()) {
+        if (resolvedEntries.isEmpty()) {
             col.addView(TextView(context).apply {
                 text = "тапни — выбери приложения"
                 Ds.applyBody(this, appearance, palette.inkMuted, 14f)
                 gravity = hGrav
             })
         } else {
-            val pm = context.packageManager
-            val limit = if (isPreview) 5 else pkgs.size
-            pkgs.take(limit).forEach { pkg ->
-                val label = aliases[pkg]
-                    ?: cached[pkg]
-                    ?: runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }
-                        .getOrDefault(pkg.substringAfterLast('.'))
-                col.addView(TextView(context).apply {
-                    text = label
-                    Ds.applyAppRow(this, appearance, palette.inkPrimary, isHome = !isCompact)
-                    textSize = (if (isCompact) 14f else appearance.appTextScale.homeSp) * scale.coerceIn(0.75f, 1.5f)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    gravity = Gravity.CENTER_VERTICAL or hGrav
-                    minHeight = dp(if (isCompact) 34 else Ds.TOUCH_MIN_DP)
+            val cols = if (isCompact) {
+                if (item.effectiveCols >= 3) item.folderColumns.coerceIn(1, 3)
+                else if (item.effectiveCols == 2) item.folderColumns.coerceIn(1, 2)
+                else 1
+            } else {
+                item.folderColumns.coerceIn(1, 3)
+            }
+            // In compact expandable mode, show a clean preview count proportional to tile height + "+N" expand row
+            val compactMaxVisible = when {
+                !isCompact -> resolvedEntries.size
+                isPreview -> (cols * 3).coerceAtMost(resolvedEntries.size)
+                item.folderExpandable -> (item.effectiveRows * 2 * cols).coerceAtLeast(2)
+                else -> resolvedEntries.size
+            }
+            val shown = resolvedEntries.take(compactMaxVisible)
+            val remaining = (resolvedEntries.size - shown.size).coerceAtLeast(0)
+
+            fun makeAppRow(app: AppEntry): TextView = TextView(context).apply {
+                text = if (app.isWorkProfile) Ds.withWorkBadge(context, app.label, palette.inkPrimary) else app.label
+                Ds.applyAppRow(this, appearance, palette.inkPrimary, isHome = !isCompact)
+                textSize = (if (isCompact) 13.5f else appearance.appTextScale.homeSp) * scale.coerceIn(0.75f, 1.45f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER_VERTICAL or hGrav
+                minHeight = dp(if (isCompact) 30 else Ds.TOUCH_MIN_DP)
+                applyAdaptiveShadow(appearance, palette)
+                iconManager?.attachIcon(this, app, appearance, iconTint, scope, sizeDp = if (isCompact) 18 else 22)
+                if (!isPreview) {
+                    setOnClickListener {
+                        Haptics.tick(it)
+                        if (isCompact && item.folderExpandable && item.effectiveRows <= 1) {
+                            onOpenAppGrid(item)
+                        } else if (app.shortcutId.isNotBlank()) {
+                            appRepo.launchAppKey(app.key, shortcuts)
+                        } else {
+                            appRepo.launch(app.packageName, app.activityName, app.userSerial)
+                        }
+                    }
+                    setOnLongClickListener {
+                        Haptics.longPress(it)
+                        onEditWidget(item)
+                        true
+                    }
+                }
+            }
+
+            if (cols > 1) {
+                val appGrid = GridLayout(context).apply {
+                    columnCount = cols
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     )
-                    applyAdaptiveShadow(appearance, palette)
-                    if (!isPreview) {
-                        setOnClickListener {
-                            Haptics.tick(it)
-                            appRepo.launch(pkg)
-                        }
-                        setOnLongClickListener {
-                            Haptics.longPress(it)
-                            onEditWidget(item)
-                            true
-                        }
+                }
+                shown.forEachIndexed { idx, app ->
+                    val tv = makeAppRow(app)
+                    val lp = GridLayout.LayoutParams(
+                        GridLayout.spec(idx / cols),
+                        GridLayout.spec(idx % cols, 1f)
+                    ).apply {
+                        width = 0
+                        height = ViewGroup.LayoutParams.WRAP_CONTENT
+                        marginEnd = if (idx % cols < cols - 1) dp(6) else 0
                     }
+                    appGrid.addView(tv, lp)
+                }
+                col.addView(appGrid)
+            } else {
+                shown.forEach { app ->
+                    col.addView(
+                        makeAppRow(app).apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            )
+                        }
+                    )
+                }
+            }
+
+            if (remaining > 0 && !isPreview) {
+                col.addView(TextView(context).apply {
+                    text = "+$remaining ещё →"
+                    Ds.applyMicro(this, appearance, palette.accent)
+                    textSize = 11f
+                    gravity = Gravity.CENTER_VERTICAL or hGrav
+                    setPadding(0, dp(4), 0, dp(2))
+                    setOnClickListener { openFolderOrEdit(it) }
                 })
             }
         }
-        scroll.addView(col)
-        root.addView(scroll)
+
+        if (!isCompact) {
+            val scroll = ScrollView(context).apply {
+                isVerticalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                isFillViewport = true
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            scroll.addView(col)
+            root.addView(scroll)
+        } else {
+            root.addView(
+                col,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        return root
+    }
+
+    private fun buildGoogleSearch(
+        item: WidgetItem,
+        isCompact: Boolean,
+        isPreview: Boolean,
+        appearance: AppearanceConfig,
+        palette: ResolvedPalette
+    ): View {
+        val root = FrameLayout(context).apply {
+            if (isCompact) {
+                Ds.applySurface(this, appearance.surfaceStyle, palette, Ds.RADIUS_CARD_DP)
+            } else {
+                setBackgroundColor(Color.TRANSPARENT)
+                if (!isPreview) {
+                    setPadding(dp(24), safeTopPx + dp(20), dp(24), safeBottomPx + dp(28))
+                }
+            }
+        }
+
+        val bar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(if (isCompact) 8 else 12), dp(6), dp(if (isCompact) 4 else 8), dp(6))
+            val bottomLine = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(palette.hairlineStrong)
+            }
+            background = LayerDrawable(arrayOf(bottomLine)).apply {
+                setLayerGravity(0, Gravity.BOTTOM)
+                setLayerHeight(0, dp(1) + 1)
+            }
+        }
+
+        fun tintedIcon(resId: Int, tint: Int, sizeDp: Int = 20): ImageView = ImageView(context).apply {
+            val d = ContextCompat.getDrawable(context, resId)?.mutate()
+            if (d != null) {
+                DrawableCompat.setTint(d, tint)
+                setImageDrawable(d)
+            }
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        }
+
+        fun actionIconBtn(resId: Int, contentDesc: String, onTap: () -> Unit): FrameLayout = FrameLayout(context).apply {
+            contentDescription = contentDesc
+            isClickable = true
+            isFocusable = true
+            val touchW = dp(if (isCompact) 42 else 48)
+            val touchH = dp(if (isCompact) 44 else 48)
+            layoutParams = LinearLayout.LayoutParams(touchW, touchH)
+            addView(
+                tintedIcon(resId, palette.inkPrimary, if (isCompact) 20 else 22),
+                FrameLayout.LayoutParams(dp(if (isCompact) 20 else 22), dp(if (isCompact) 20 else 22), Gravity.CENTER)
+            )
+            if (!isPreview) {
+                setOnClickListener {
+                    Haptics.tick(it)
+                    onTap()
+                }
+            }
+        }
+
+        fun tryStartAny(intents: List<Intent>): Boolean {
+            val pm = context.packageManager
+            for (intent in intents) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val resolved = runCatching { pm.resolveActivity(intent, 0) }.getOrNull()
+                if (resolved != null) {
+                    val ok = runCatching { context.startActivity(intent); true }.getOrDefault(false)
+                    if (ok) return true
+                }
+            }
+            // Fallback: try direct launch without resolveActivity (in case of deep link / alias)
+            for (intent in intents) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val ok = runCatching { context.startActivity(intent); true }.getOrDefault(false)
+                if (ok) return true
+            }
+            return false
+        }
+
+        fun launchGoogleSearch() {
+            if (launchCustomTapApp(item)) return
+            val pm = context.packageManager
+            val candidates = listOfNotNull(
+                Intent("android.search.action.GLOBAL_SEARCH").setPackage("com.google.android.googlequicksearchbox"),
+                Intent(Intent.ACTION_WEB_SEARCH).setPackage("com.google.android.googlequicksearchbox"),
+                pm.getLaunchIntentForPackage("com.google.android.googlequicksearchbox"),
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com"))
+            )
+            tryStartAny(candidates)
+        }
+
+        fun launchGoogleAiMode() {
+            val pm = context.packageManager
+            val candidates = listOfNotNull(
+                // Dedicated Gemini app if installed
+                pm.getLaunchIntentForPackage("com.google.android.apps.bard"),
+                // Google App Gemini / AI Mode activity
+                Intent(Intent.ACTION_MAIN).setClassName(
+                    "com.google.android.googlequicksearchbox",
+                    "com.google.android.apps.search.assistant.surfaces.voice.robin.main.MainActivity"
+                ),
+                Intent(Intent.ACTION_VIEW, Uri.parse("googleapp://search?udm=50"))
+                    .setPackage("com.google.android.googlequicksearchbox"),
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?udm=50"))
+                    .setPackage("com.google.android.googlequicksearchbox"),
+                pm.getLaunchIntentForPackage("com.google.android.googlequicksearchbox"),
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?udm=50"))
+            )
+            tryStartAny(candidates)
+        }
+
+        fun launchGoogleLens() {
+            val pm = context.packageManager
+            val candidates = listOfNotNull(
+                pm.getLaunchIntentForPackage("com.google.ar.lens"),
+                Intent(Intent.ACTION_VIEW, Uri.parse("google://lens"))
+                    .setPackage("com.google.android.googlequicksearchbox"),
+                Intent(Intent.ACTION_VIEW, Uri.parse("google://lens")),
+                Intent("com.google.android.googlequicksearchbox.LENS")
+                    .setPackage("com.google.android.googlequicksearchbox"),
+                Intent(Intent.ACTION_MAIN).setClassName(
+                    "com.google.android.googlequicksearchbox",
+                    "com.google.android.apps.search.lens.LensActivity"
+                ),
+                Intent(Intent.ACTION_MAIN).setClassName(
+                    "com.google.android.googlequicksearchbox",
+                    "com.google.android.apps.search.lens.LensExportedActivity"
+                ),
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://lens.google.com/"))
+                    .setPackage("com.google.android.googlequicksearchbox"),
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://lens.google.com/"))
+            )
+            tryStartAny(candidates)
+        }
+
+        fun launchGoogleVoice() {
+            val voiceSearch = Intent(RecognizerIntent.ACTION_WEB_SEARCH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            }
+            val voiceSearchGoogle = Intent(voiceSearch).setPackage("com.google.android.googlequicksearchbox")
+            val candidates = listOf(
+                Intent(Intent.ACTION_MAIN).setClassName(
+                    "com.google.android.googlequicksearchbox",
+                    "com.google.android.googlequicksearchbox.VoiceSearchActivity"
+                ),
+                Intent("android.intent.action.VOICE_ASSIST").setPackage("com.google.android.googlequicksearchbox"),
+                Intent(Intent.ACTION_VOICE_COMMAND).setPackage("com.google.android.googlequicksearchbox"),
+                voiceSearchGoogle,
+                Intent("android.intent.action.VOICE_ASSIST"),
+                Intent(Intent.ACTION_VOICE_COMMAND),
+                voiceSearch
+            )
+            tryStartAny(candidates)
+        }
+
+        // Left: monochrome Google G logo
+        val logoWrap = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(40))
+            addView(
+                tintedIcon(R.drawable.ic_google_g, palette.inkPrimary, if (isCompact) 19 else 22),
+                FrameLayout.LayoutParams(dp(if (isCompact) 19 else 22), dp(if (isCompact) 19 else 22), Gravity.CENTER)
+            )
+        }
+        bar.addView(logoWrap)
+
+        // Center clickable area
+        bar.addView(TextView(context).apply {
+            text = if (item.effectiveCols >= 3 || !isCompact) item.subtitle.ifBlank { "" } else ""
+            Ds.applyBody(this, appearance, palette.inkMuted, 14f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, dp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        })
+
+        // Right: AI Mode, Lens, Voice
+        bar.addView(actionIconBtn(R.drawable.ic_google_ai_mode, "AI Mode") { launchGoogleAiMode() })
+        bar.addView(actionIconBtn(R.drawable.ic_google_lens, "Google Lens") { launchGoogleLens() })
+        bar.addView(actionIconBtn(R.drawable.ic_google_mic, "Voice Search") { launchGoogleVoice() })
+
+        if (!isPreview) {
+            bar.setOnClickListener {
+                Haptics.tick(it)
+                launchGoogleSearch()
+            }
+        }
+
+        root.addView(
+            bar,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                alignGravity(item.align)
+            )
+        )
+        return root
+    }
+
+    private fun buildWeather(
+        item: WidgetItem,
+        isCompact: Boolean,
+        isPreview: Boolean,
+        appearance: AppearanceConfig,
+        palette: ResolvedPalette
+    ): View {
+        val (root, content) = cardContainer(item, isCompact, isPreview, appearance, palette)
+        val scale = item.scale.coerceIn(0.50f, 2.20f)
+        val hGrav = horizontalGravity(item.align)
+        val isTiny = isCompact && item.effectiveCols <= 2 && item.effectiveRows <= 1
+        val showForecast = !isCompact || (item.effectiveCols >= 3 && item.effectiveRows >= 2) || item.effectiveRows >= 3
+
+        val tempView = TextView(context).apply {
+            val baseSp = if (isTiny) 24f else if (isCompact) 32f else if (isPreview) 40f else 62f
+            if (isCompact) Ds.applyMetric(this, appearance, palette.inkPrimary, baseSp * scale)
+            else Ds.applyDisplay(this, appearance, palette.inkPrimary, baseSp * scale)
+            gravity = hGrav
+            fitSingleLineMetric(baseSp * scale)
+            applyAdaptiveShadow(appearance, palette)
+        }
+        val condView = TextView(context).apply {
+            val baseSp = if (isCompact) 12f else 16f
+            Ds.applyBody(this, appearance, palette.inkSecondary, baseSp * scale.coerceIn(0.65f, 1.5f))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = hGrav
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            applyAdaptiveShadow(appearance, palette)
+        }
+        val metaView = TextView(context).apply {
+            Ds.applyMicro(this, appearance, palette.inkMuted)
+            textSize = (if (isCompact) 10f else 12f) * scale.coerceIn(0.75f, 1.4f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = hGrav
+            setPadding(0, dp(3), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            applyAdaptiveShadow(appearance, palette)
+        }
+        val forecastBox = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL or hGrav
+            setPadding(0, dp(if (isCompact) 6 else 14), 0, 0)
+            visibility = View.GONE
+        }
+
+        content.addView(tempView)
+        if (!isTiny) {
+            content.addView(condView)
+            content.addView(metaView)
+        }
+        if (showForecast) {
+            content.addView(forecastBox)
+        }
+
+        fun bindSnapshot(snap: WeatherSnapshot) {
+            val glyph = WeatherRepository.glyphWmo(snap.weatherCode)
+            tempView.text = if (isTiny) "$glyph ${snap.tempC}°" else "${snap.tempC}°"
+            condView.text = "$glyph ${WeatherRepository.describeWmo(snap.weatherCode)}"
+            val today = snap.daily.firstOrNull()
+            val range = if (today != null) " · ${today.minC}°/${today.maxC}°" else ""
+            metaView.text = if (!isCompact) {
+                "${snap.city} · ${L10n.weatherFeels} ${snap.feelsLikeC}° · ${L10n.weatherWind} ${snap.windKmh}"
+            } else {
+                "${snap.city}$range"
+            }
+            if (showForecast && snap.daily.size > 1) {
+                forecastBox.removeAllViews()
+                snap.daily.drop(1).take(3).forEachIndexed { idx, d ->
+                    val dayCol = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = hGrav
+                        setPadding(0, 0, if (idx < 2) dp(14) else 0, 0)
+                    }
+                    dayCol.addView(TextView(context).apply {
+                        text = d.dateIso.takeLast(5)
+                        Ds.applyMicro(this, appearance, palette.inkMuted)
+                        textSize = 9.5f
+                    })
+                    dayCol.addView(TextView(context).apply {
+                        text = "${WeatherRepository.glyphWmo(d.code)} ${d.maxC}°/${d.minC}°"
+                        Ds.applyBody(this, appearance, palette.inkSecondary, if (isCompact) 11f else 13f)
+                        applyAdaptiveShadow(appearance, palette)
+                    })
+                    forecastBox.addView(dayCol)
+                }
+                forecastBox.visibility = View.VISIBLE
+            }
+        }
+
+        if (isPreview) {
+            bindSnapshot(
+                WeatherSnapshot(
+                    city = item.weatherCity.ifBlank { "Москва" },
+                    tempC = 14,
+                    feelsLikeC = 12,
+                    windKmh = 11,
+                    weatherCode = 1,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
+            return root
+        }
+
+        val repo = weatherRepo
+        val hasCoords = !item.weatherLat.isNaN() && !item.weatherLon.isNaN()
+        fun refreshWeather(force: Boolean = false) {
+            if (repo == null) return
+            val coords = when {
+                item.weatherUseLocation -> repo.getLastKnownCoordinates() ?: if (hasCoords) item.weatherLat to item.weatherLon else null
+                hasCoords -> item.weatherLat to item.weatherLon
+                else -> null
+            }
+            if (coords == null) {
+                tempView.text = "--°"
+                condView.text = L10n.weatherTapCity
+                metaView.text = ""
+                return
+            }
+            val cacheKey = item.id
+            val cached = repo.getCached(cacheKey)
+            if (cached != null) {
+                bindSnapshot(cached)
+            } else {
+                tempView.text = "…"
+                condView.text = L10n.weatherLoading
+                metaView.text = item.weatherCity
+            }
+            if (!force && repo.isFresh(cached)) return
+            scope.launch {
+                val cityLabel = item.weatherCity.ifBlank { if (item.weatherUseLocation) "рядом" else "погода" }
+                repo.fetchWeather(cacheKey, coords.first, coords.second, cityLabel)
+                    .onSuccess { bindSnapshot(it) }
+                    .onFailure {
+                        if (cached == null) {
+                            tempView.text = "--°"
+                            condView.text = L10n.aiNoNetwork
+                        }
+                    }
+            }
+        }
+
+        refreshWeather(force = false)
+        root.setOnClickListener {
+            Haptics.tick(it)
+            if (launchCustomTapApp(item)) return@setOnClickListener
+            if (!hasCoords && !item.weatherUseLocation) {
+                onEditWidget(item)
+            } else {
+                refreshWeather(force = true)
+            }
+        }
         return root
     }
 }

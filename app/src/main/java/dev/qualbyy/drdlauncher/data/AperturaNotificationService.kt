@@ -1,5 +1,6 @@
 package dev.qualbyy.drdlauncher.data
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
@@ -8,6 +9,7 @@ import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -217,6 +219,36 @@ class AperturaNotificationService : NotificationListenerService() {
             val ctrl = instance?.activeController ?: return false
             return runCatching {
                 ctrl.transportControls.skipToPrevious()
+                true
+            }.getOrDefault(false)
+        }
+
+        fun openActiveMediaApp(context: Context): Boolean {
+            val ctrl = instance?.activeController
+            val pkg = ctrl?.packageName?.takeIf { it.isNotBlank() } ?: mediaState.packageName
+            // On Android 14/15, launching the app directly from foreground Activity is never blocked by BAL restrictions.
+            if (pkg.isNotBlank()) {
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)
+                if (launchIntent != null) {
+                    launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val ok = runCatching {
+                        context.startActivity(launchIntent)
+                        true
+                    }.getOrDefault(false)
+                    if (ok) return true
+                }
+            }
+            val pending = ctrl?.sessionActivity ?: return false
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val opts = ActivityOptions.makeBasic()
+                        .setPendingIntentBackgroundActivityStartMode(
+                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                        )
+                    pending.send(null, 0, null, null, null, null, opts.toBundle())
+                } else {
+                    pending.send()
+                }
                 true
             }.getOrDefault(false)
         }

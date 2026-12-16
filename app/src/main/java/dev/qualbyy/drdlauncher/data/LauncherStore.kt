@@ -84,14 +84,38 @@ class LauncherStore(context: Context) {
             SchedulePreset.valueOf(prefs.getString("schedule_preset", SchedulePreset.STANDARD.name)!!)
         }.getOrDefault(SchedulePreset.STANDARD),
         miniWidgetLimit = prefs.getInt("mini_widget_limit", 6).coerceIn(2, 6),
-        boardColumns = prefs.getInt("board_columns", 2).coerceIn(1, 4),
+        boardColumns = run {
+            val raw = prefs.getInt("board_columns", 4)
+            if (!prefs.getBoolean("grid_v2_migrated", false) && prefs.contains("board_columns")) {
+                val migrated = (raw * 2).coerceIn(2, 6)
+                prefs.edit().putInt("board_columns", migrated).putBoolean("grid_v2_migrated", true).apply()
+                migrated
+            } else {
+                if (!prefs.getBoolean("grid_v2_migrated", false)) {
+                    prefs.edit().putBoolean("grid_v2_migrated", true).apply()
+                }
+                raw.coerceIn(2, 6)
+            }
+        },
         boardCardHeightDp = prefs.getInt("board_card_height_dp", 124).coerceIn(48, 220),
         boardGapDp = prefs.getInt("board_gap_dp", 6).coerceIn(0, 16),
         showBoardAddButton = prefs.getBoolean("show_board_add_button", true),
         pinnedColumns = prefs.getInt("pinned_columns", 1).coerceIn(1, 2),
         language = runCatching {
             AppLanguage.valueOf(prefs.getString("app_language", AppLanguage.SYSTEM.name)!!)
-        }.getOrDefault(AppLanguage.SYSTEM)
+        }.getOrDefault(AppLanguage.SYSTEM),
+        homeSpacerEnabled = prefs.getBoolean("home_spacer_enabled", false),
+        homeSpacerHeightPct = prefs.getInt("home_spacer_height_pct", 25).coerceIn(0, 60),
+        appIconPosition = runCatching {
+            AppIconPosition.valueOf(prefs.getString("app_icon_position", AppIconPosition.OFF.name)!!)
+        }.getOrDefault(AppIconPosition.OFF),
+        appIconMode = AppIconMode.parseLegacy(prefs.getString("app_icon_mode", AppIconMode.ORIGINAL.name)),
+        appIconNativeFallbackForced = prefs.getBoolean("app_icon_native_fallback_forced", true),
+        appIconForceAllMono = prefs.getBoolean("app_icon_force_all_mono", false),
+        appIconOnlinePack = runCatching {
+            OnlineIconPack.valueOf(prefs.getString("app_icon_online_pack", OnlineIconPack.LAWNICONS.name)!!)
+        }.getOrDefault(OnlineIconPack.LAWNICONS),
+        appIconUseAccent = prefs.getBoolean("app_icon_use_accent", false)
     )
 
     fun saveAppearance(config: AppearanceConfig) {
@@ -116,12 +140,21 @@ class LauncherStore(context: Context) {
             .putString("notification_badge_style", config.notificationBadgeStyle.name)
             .putString("schedule_preset", config.schedulePreset.name)
             .putInt("mini_widget_limit", config.miniWidgetLimit.coerceIn(2, 6))
-            .putInt("board_columns", config.boardColumns.coerceIn(1, 4))
+            .putInt("board_columns", config.boardColumns.coerceIn(2, 6))
+            .putBoolean("grid_v2_migrated", true)
             .putInt("board_card_height_dp", config.boardCardHeightDp.coerceIn(48, 220))
             .putInt("board_gap_dp", config.boardGapDp.coerceIn(0, 16))
             .putBoolean("show_board_add_button", config.showBoardAddButton)
             .putInt("pinned_columns", config.pinnedColumns.coerceIn(1, 2))
             .putString("app_language", config.language.name)
+            .putBoolean("home_spacer_enabled", config.homeSpacerEnabled)
+            .putInt("home_spacer_height_pct", config.homeSpacerHeightPct.coerceIn(0, 60))
+            .putString("app_icon_position", config.appIconPosition.name)
+            .putString("app_icon_mode", config.appIconMode.name)
+            .putBoolean("app_icon_native_fallback_forced", config.appIconNativeFallbackForced)
+            .putBoolean("app_icon_force_all_mono", config.appIconForceAllMono)
+            .putString("app_icon_online_pack", config.appIconOnlinePack.name)
+            .putBoolean("app_icon_use_accent", config.appIconUseAccent)
             .apply()
     }
 
@@ -166,6 +199,84 @@ class LauncherStore(context: Context) {
         bitmap.recycle()
         outFile.absolutePath
     }.getOrNull()
+
+    /** Imports a custom app icon preserving alpha transparency as 256px max PNG. */
+    fun importIconPng(uri: Uri, namePrefix: String): String? = runCatching {
+        val dir = File(appContext.filesDir, "app_icons").apply { mkdirs() }
+        val source = ImageDecoder.createSource(appContext.contentResolver, uri)
+        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val maxDim = max(info.size.width, info.size.height)
+            if (maxDim > 256) {
+                val scale = 256f / maxDim.toFloat()
+                decoder.setTargetSize(
+                    (info.size.width * scale).roundToInt().coerceAtLeast(1),
+                    (info.size.height * scale).roundToInt().coerceAtLeast(1)
+                )
+            }
+        }
+        val safePrefix = namePrefix.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(40)
+        val outFile = File(dir, "${safePrefix}_${System.currentTimeMillis()}.png")
+        FileOutputStream(outFile).use { fos ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+        }
+        bitmap.recycle()
+        outFile.absolutePath
+    }.getOrNull()
+
+    fun getAppIconOverrides(): Map<String, AppIconOverride> {
+        val raw = prefs.getString("app_icon_overrides", "{}") ?: "{}"
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { key ->
+                    val child = obj.optJSONObject(key) ?: return@forEach
+                    put(key, AppIconOverride.fromJson(child))
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun setAppIconOverride(appKey: String, override: AppIconOverride?) {
+        val obj = runCatching { JSONObject(prefs.getString("app_icon_overrides", "{}") ?: "{}") }
+            .getOrDefault(JSONObject())
+        val prevPath = obj.optJSONObject(appKey)?.optString("customPath", "").orEmpty()
+        if (override == null || (override.mode == AppIconOverrideMode.INHERIT && override.customPath.isBlank())) {
+            obj.remove(appKey)
+            if (prevPath.isNotBlank()) runCatching { File(prevPath).delete() }
+        } else {
+            if (prevPath.isNotBlank() && prevPath != override.customPath) {
+                runCatching { File(prevPath).delete() }
+            }
+            obj.put(appKey, override.toJson())
+        }
+        prefs.edit().putString("app_icon_overrides", obj.toString()).apply()
+    }
+
+    fun getPinnedShortcuts(): List<PinnedShortcutEntry> {
+        val raw = prefs.getString("pinned_shortcuts", "[]") ?: "[]"
+        return runCatching {
+            val arr = JSONArray(raw)
+            List(arr.length()) { PinnedShortcutEntry.fromJson(arr.getJSONObject(it)) }
+                .filter { it.id.isNotBlank() && it.packageName.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+
+    fun addPinnedShortcut(entry: PinnedShortcutEntry) {
+        val list = getPinnedShortcuts().filterNot { it.key == entry.key } + entry
+        val arr = JSONArray().apply { list.forEach { put(it.toJson()) } }
+        prefs.edit().putString("pinned_shortcuts", arr.toString()).apply()
+    }
+
+    fun removePinnedShortcut(key: String) {
+        val current = getPinnedShortcuts()
+        current.firstOrNull { it.key == key }?.iconPath?.takeIf { it.isNotBlank() }?.let {
+            runCatching { File(it).delete() }
+        }
+        val next = current.filterNot { it.key == key }
+        val arr = JSONArray().apply { next.forEach { put(it.toJson()) } }
+        prefs.edit().putString("pinned_shortcuts", arr.toString()).apply()
+    }
 
     /** Imports a user-supplied .ttf/.otf font (e.g., Lytkin) into private app storage. */
     fun importFont(uri: Uri): String? = runCatching {
@@ -672,12 +783,20 @@ class LauncherStore(context: Context) {
                 put("notificationBadgeStyle", appearance.notificationBadgeStyle.name)
                 put("schedulePreset", appearance.schedulePreset.name)
                 put("miniWidgetLimit", appearance.miniWidgetLimit.coerceIn(2, 6))
-                put("boardColumns", appearance.boardColumns.coerceIn(1, 4))
+                put("boardColumns", appearance.boardColumns.coerceIn(2, 6))
                 put("boardCardHeightDp", appearance.boardCardHeightDp.coerceIn(48, 220))
                 put("boardGapDp", appearance.boardGapDp.coerceIn(0, 16))
                 put("showBoardAddButton", appearance.showBoardAddButton)
                 put("pinnedColumns", appearance.pinnedColumns.coerceIn(1, 2))
                 put("language", appearance.language.name)
+                put("homeSpacerEnabled", appearance.homeSpacerEnabled)
+                put("homeSpacerHeightPct", appearance.homeSpacerHeightPct.coerceIn(0, 60))
+                put("appIconPosition", appearance.appIconPosition.name)
+                put("appIconMode", appearance.appIconMode.name)
+                put("appIconNativeFallbackForced", appearance.appIconNativeFallbackForced)
+                put("appIconForceAllMono", appearance.appIconForceAllMono)
+                put("appIconOnlinePack", appearance.appIconOnlinePack.name)
+                put("appIconUseAccent", appearance.appIconUseAccent)
             })
             put("pinned", JSONArray(pinned))
             put("aliases", JSONObject(aliases))
@@ -719,13 +838,23 @@ class LauncherStore(context: Context) {
                 schedulePreset = runCatching { SchedulePreset.valueOf(appObj.optString("schedulePreset")) }
                     .getOrDefault(SchedulePreset.STANDARD),
                 miniWidgetLimit = appObj.optInt("miniWidgetLimit", 6).coerceIn(2, 6),
-                boardColumns = appObj.optInt("boardColumns", 2).coerceIn(1, 4),
+                boardColumns = appObj.optInt("boardColumns", 4).coerceIn(2, 6),
                 boardCardHeightDp = appObj.optInt("boardCardHeightDp", 124).coerceIn(48, 220),
                 boardGapDp = appObj.optInt("boardGapDp", 6).coerceIn(0, 16),
                 showBoardAddButton = appObj.optBoolean("showBoardAddButton", true),
                 pinnedColumns = appObj.optInt("pinnedColumns", 1).coerceIn(1, 2),
                 language = runCatching { AppLanguage.valueOf(appObj.optString("language")) }
-                    .getOrDefault(AppLanguage.SYSTEM)
+                    .getOrDefault(AppLanguage.SYSTEM),
+                homeSpacerEnabled = appObj.optBoolean("homeSpacerEnabled", false),
+                homeSpacerHeightPct = appObj.optInt("homeSpacerHeightPct", 25).coerceIn(0, 60),
+                appIconPosition = runCatching { AppIconPosition.valueOf(appObj.optString("appIconPosition")) }
+                    .getOrDefault(AppIconPosition.OFF),
+                appIconMode = AppIconMode.parseLegacy(appObj.optString("appIconMode")),
+                appIconNativeFallbackForced = appObj.optBoolean("appIconNativeFallbackForced", true),
+                appIconForceAllMono = appObj.optBoolean("appIconForceAllMono", false),
+                appIconOnlinePack = runCatching { OnlineIconPack.valueOf(appObj.optString("appIconOnlinePack")) }
+                    .getOrDefault(OnlineIconPack.LAWNICONS),
+                appIconUseAccent = appObj.optBoolean("appIconUseAccent", false)
             )
             val mode = runCatching { ContextMode.valueOf(root.optString("contextMode")) }.getOrDefault(ContextMode.AUTO)
             val pinnedArr = root.optJSONArray("pinned") ?: JSONArray()

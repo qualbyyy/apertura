@@ -3,17 +3,24 @@ package dev.qualbyy.drdlauncher.data
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.LauncherApps
 import android.content.pm.ShortcutInfo
+import android.graphics.drawable.Drawable
+import android.net.Uri
 import android.os.Process
 import android.os.UserHandle
 import android.os.UserManager
+import dev.qualbyy.drdlauncher.ui.L10n
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 
 data class AppShortcutItem(
     val id: String,
@@ -75,30 +82,140 @@ class AppRepository(private val context: Context) {
             .toList()
     }
 
-    private fun resolveUser(userSerial: Long): UserHandle {
+    private var launcherCallback: LauncherApps.Callback? = null
+
+    fun registerLauncherCallback(onChanged: () -> Unit) {
+        val la = launcherApps ?: return
+        unregisterLauncherCallback()
+        val cb = object : LauncherApps.Callback() {
+            override fun onPackageRemoved(packageName: String?, user: UserHandle?) = onChanged()
+            override fun onPackageAdded(packageName: String?, user: UserHandle?) = onChanged()
+            override fun onPackageChanged(packageName: String?, user: UserHandle?) = onChanged()
+            override fun onPackagesAvailable(packageNames: Array<out String>?, user: UserHandle?, replacing: Boolean) = onChanged()
+            override fun onPackagesUnavailable(packageNames: Array<out String>?, user: UserHandle?, replacing: Boolean) = onChanged()
+            override fun onShortcutsChanged(packageName: String, shortcuts: MutableList<ShortcutInfo>, user: UserHandle) = onChanged()
+        }
+        runCatching {
+            la.registerCallback(cb)
+            launcherCallback = cb
+        }
+    }
+
+    fun unregisterLauncherCallback() {
+        val cb = launcherCallback ?: return
+        runCatching { launcherApps?.unregisterCallback(cb) }
+        launcherCallback = null
+    }
+
+    fun getUserSerial(user: UserHandle): Long =
+        runCatching { userManager?.getSerialNumberForUser(user) ?: 0L }.getOrDefault(0L)
+
+    fun resolveUser(userSerial: Long): UserHandle {
         if (userSerial == 0L) return Process.myUserHandle()
         return userManager?.getUserForSerialNumber(userSerial) ?: Process.myUserHandle()
     }
 
     fun launch(packageName: String, activityName: String = "", userSerial: Long = 0L): Boolean {
         val la = launcherApps
-        if (la != null && activityName.isNotBlank()) {
-            val started = runCatching {
-                la.startMainActivity(
-                    ComponentName(packageName, activityName),
-                    resolveUser(userSerial),
-                    null,
-                    null
-                )
-                true
-            }.getOrDefault(false)
-            if (started) return true
+        val user = resolveUser(userSerial)
+        if (la != null) {
+            val targetActivity = activityName.ifBlank {
+                runCatching { la.getActivityList(packageName, user).firstOrNull()?.componentName?.className }.getOrNull().orEmpty()
+            }
+            if (targetActivity.isNotBlank()) {
+                val started = runCatching {
+                    la.startMainActivity(
+                        ComponentName(packageName, targetActivity),
+                        user,
+                        null,
+                        null
+                    )
+                    true
+                }.getOrDefault(false)
+                if (started) return true
+            }
         }
         val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return false
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(intent)
         return true
     }
+
+    fun launchAppKey(rawKey: String, shortcuts: List<PinnedShortcutEntry> = emptyList()): Boolean {
+        if (rawKey.startsWith("shortcut:")) {
+            val entry = shortcuts.firstOrNull { it.key == rawKey } ?: return false
+            return launchPinnedShortcut(entry)
+        }
+        val (pkg, serial) = AppEntry.parseKey(rawKey)
+        return launch(pkg, "", serial)
+    }
+
+    fun launchPinnedShortcut(entry: PinnedShortcutEntry): Boolean {
+        val la = launcherApps ?: return false
+        return runCatching {
+            la.startShortcut(entry.packageName, entry.id, null, null, resolveUser(entry.userSerial))
+            true
+        }.getOrDefault(false)
+    }
+
+    fun resolveLabel(packageName: String, userSerial: Long = 0L): String? {
+        val la = launcherApps
+        if (la != null) {
+            val lbl = runCatching {
+                la.getActivityList(packageName, resolveUser(userSerial)).firstOrNull()?.label?.toString()
+            }.getOrNull()
+            if (!lbl.isNullOrBlank()) return lbl
+        }
+        return runCatching {
+            val pm = context.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString()
+        }.getOrNull()
+    }
+
+    fun loadActivityIcon(packageName: String, activityName: String = "", userSerial: Long = 0L): Drawable? {
+        val la = launcherApps
+        if (la != null) {
+            val user = resolveUser(userSerial)
+            val info = runCatching {
+                val list = la.getActivityList(packageName, user)
+                list.firstOrNull { activityName.isNotBlank() && it.componentName.className == activityName }
+                    ?: list.firstOrNull()
+            }.getOrNull()
+            if (info != null) {
+                return runCatching { info.getIcon(0) }.getOrNull()
+            }
+        }
+        return runCatching { context.packageManager.getApplicationIcon(packageName) }.getOrNull()
+    }
+
+    fun canUninstall(packageName: String, userSerial: Long = 0L): Boolean {
+        if (packageName.isBlank() || packageName == context.packageName) return false
+        val la = launcherApps
+        if (la != null && userSerial != 0L) {
+            val info = runCatching {
+                la.getActivityList(packageName, resolveUser(userSerial)).firstOrNull()?.applicationInfo
+            }.getOrNull()
+            if (info != null) {
+                val isSys = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                val isUpdatedSys = (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                return !isSys || isUpdatedSys
+            }
+        }
+        return runCatching {
+            val info = context.packageManager.getApplicationInfo(packageName, 0)
+            val isSys = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            val isUpdatedSys = (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+            !isSys || isUpdatedSys
+        }.getOrDefault(true)
+    }
+
+    fun buildUninstallIntent(app: AppEntry): Intent =
+        Intent(Intent.ACTION_DELETE, Uri.fromParts("package", app.packageName, null)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (app.userSerial != 0L) {
+                putExtra(Intent.EXTRA_USER, resolveUser(app.userSerial))
+            }
+        }
 
     fun getShortcuts(packageName: String, userSerial: Long = 0L, maxCount: Int = 4): List<AppShortcutItem> {
         val la = launcherApps ?: return emptyList()
@@ -196,18 +313,23 @@ class AiClient {
                 val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
 
                 if (code !in 200..299) {
-                    error("API $code: ${body.take(240)}")
+                    error(parseApiError(code, body))
                 }
 
                 val json = JSONObject(body)
-                val content = json.getJSONArray("choices")
-                    .getJSONObject(0)
-                    .getJSONObject("message")
-                    .getString("content")
-                content.trim()
+                val choices = json.optJSONArray("choices")
+                val content = choices?.optJSONObject(0)
+                    ?.optJSONObject("message")
+                    ?.optString("content", "")
+                    ?.trim()
+                    .orEmpty()
+                if (content.isEmpty()) error(L10n.aiEmptyResponse)
+                content
             } finally {
                 conn.disconnect()
             }
+        }.recoverCatching { err ->
+            throw IllegalStateException(formatThrowable(err), err)
         }
     }
 
@@ -240,16 +362,37 @@ class AiClient {
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
                 if (code !in 200..299) {
-                    error("API $code: ${body.take(200)}")
+                    error(parseApiError(code, body))
                 }
                 parseModelIdsFromJson(body)
             } finally {
                 conn.disconnect()
             }
+        }.recoverCatching { err ->
+            throw IllegalStateException(formatThrowable(err), err)
         }
     }
 
     companion object {
+        fun parseApiError(httpCode: Int, rawBody: String): String {
+            val detail = runCatching {
+                val obj = JSONObject(rawBody)
+                val errObj = obj.optJSONObject("error")
+                val msg = errObj?.optString("message", "").orEmpty()
+                    .ifBlank { obj.optString("message", "") }
+                    .ifBlank { obj.optString("detail", "") }
+                val meta = errObj?.optJSONObject("metadata")?.optString("raw", "").orEmpty()
+                listOf(msg, meta).firstOrNull { it.isNotBlank() }.orEmpty()
+            }.getOrDefault("")
+            return L10n.aiError(httpCode, detail)
+        }
+
+        fun formatThrowable(err: Throwable): String = when (err) {
+            is SocketTimeoutException -> L10n.aiTimeout
+            is UnknownHostException, is ConnectException -> L10n.aiNoNetwork
+            else -> err.message?.takeIf { it.isNotBlank() } ?: L10n.aiNoNetwork
+        }
+
         fun parseModelIdsFromJson(rawJson: String): List<String> {
             val root = JSONObject(rawJson)
             val ids = mutableListOf<String>()

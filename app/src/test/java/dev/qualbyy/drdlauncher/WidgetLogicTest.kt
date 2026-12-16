@@ -4,28 +4,37 @@ import dev.qualbyy.drdlauncher.data.AccentPreset
 import dev.qualbyy.drdlauncher.data.AiClient
 import dev.qualbyy.drdlauncher.data.AiConfig
 import dev.qualbyy.drdlauncher.data.AiIconPreset
+import dev.qualbyy.drdlauncher.data.AppEntry
 import dev.qualbyy.drdlauncher.data.AppFolder
+import dev.qualbyy.drdlauncher.data.AppIconMode
+import dev.qualbyy.drdlauncher.data.AppIconPosition
 import dev.qualbyy.drdlauncher.data.AppLanguage
 import dev.qualbyy.drdlauncher.data.AppTextScale
 import dev.qualbyy.drdlauncher.data.AppearanceConfig
+import dev.qualbyy.drdlauncher.data.BatteryFillSide
 import dev.qualbyy.drdlauncher.data.ContextMode
 import dev.qualbyy.drdlauncher.data.DoubleTapAction
+import dev.qualbyy.drdlauncher.data.FolderPreviewMode
 import dev.qualbyy.drdlauncher.data.FontProfile
 import dev.qualbyy.drdlauncher.data.HapticStrength
 import dev.qualbyy.drdlauncher.data.HomeAlignment
 import dev.qualbyy.drdlauncher.data.LauncherStore
 import dev.qualbyy.drdlauncher.data.NotificationBadgeStyle
+import dev.qualbyy.drdlauncher.data.OnlineIconPack
 import dev.qualbyy.drdlauncher.data.SchedulePreset
 import dev.qualbyy.drdlauncher.data.ScrollDirection
 import dev.qualbyy.drdlauncher.data.SmartSearch
 import dev.qualbyy.drdlauncher.data.SurfaceStyle
 import dev.qualbyy.drdlauncher.data.SwipeDownAction
+import dev.qualbyy.drdlauncher.data.WeatherRepository
 import dev.qualbyy.drdlauncher.data.WidgetAlign
 import dev.qualbyy.drdlauncher.data.WidgetItem
 import dev.qualbyy.drdlauncher.data.WidgetKind
 import dev.qualbyy.drdlauncher.data.WidgetPlacement
 import dev.qualbyy.drdlauncher.data.WidgetSize
 import dev.qualbyy.drdlauncher.data.WidgetSpan
+import dev.qualbyy.drdlauncher.ui.AppIconManager
+import dev.qualbyy.drdlauncher.ui.L10n
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -364,5 +373,111 @@ class WidgetLogicTest {
         assertEquals(1, parsed.folders.size)
         assertEquals("Работа", parsed.folders.first().name)
         assertEquals(WidgetKind.APP_GRID, parsed.widgets.first().kind)
+    }
+
+    @Test
+    fun gridUpTo4x4NewWidgetsAndParsersWork() {
+        val slots = MainActivity.packGridDimensions(
+            listOf(1 to 1, 3 to 1, 4 to 2, 4 to 4),
+            columns = 4
+        )
+        assertEquals(MainActivity.GridSlot(0, 0, 1, 1), slots[0])
+        assertEquals(MainActivity.GridSlot(0, 1, 3, 1), slots[1])
+        assertEquals(MainActivity.GridSlot(1, 0, 4, 2), slots[2])
+        assertEquals(MainActivity.GridSlot(3, 0, 4, 4), slots[3])
+
+        val weather = WidgetItem(
+            id = "w_weather",
+            title = "Погода",
+            placement = WidgetPlacement.BOARD,
+            kind = WidgetKind.WEATHER,
+            spanCols = 3,
+            spanRows = 2,
+            batteryFillSide = BatteryFillSide.BOTTOM,
+            folderColumns = 3,
+            folderExpandable = true,
+            folderPreviewMode = FolderPreviewMode.COMPACT_HEADER,
+            weatherCity = "Москва",
+            weatherLat = 55.7558,
+            weatherLon = 37.6173,
+            weatherUseLocation = true
+        )
+        val restored = WidgetItem.fromJson(weather.toJson())
+        assertEquals(WidgetKind.WEATHER, restored.kind)
+        assertEquals(3, restored.effectiveCols)
+        assertEquals(2, restored.effectiveRows)
+        assertEquals(BatteryFillSide.BOTTOM, restored.batteryFillSide)
+        assertEquals(3, restored.folderColumns)
+        assertEquals(FolderPreviewMode.COMPACT_HEADER, restored.folderPreviewMode)
+        assertEquals("Москва", restored.weatherCity)
+        assertTrue(restored.weatherUseLocation)
+
+        val backupJson = LauncherStore.serializeBackup(
+            appearance = AppearanceConfig(
+                homeSpacerEnabled = true,
+                homeSpacerHeightPct = 35,
+                appIconPosition = AppIconPosition.LEFT,
+                appIconMode = AppIconMode.ONLINE_PACK,
+                appIconNativeFallbackForced = true,
+                appIconOnlinePack = OnlineIconPack.ARCTICONS,
+                appIconUseAccent = true
+            ),
+            mode = ContextMode.AUTO,
+            pinned = emptyList(),
+            aliases = emptyMap(),
+            hidden = emptySet(),
+            scrimAlpha = 0.25f,
+            widgets = listOf(WidgetItem(id = "g1", title = "Google", placement = WidgetPlacement.MINI, kind = WidgetKind.GOOGLE_SEARCH))
+        )
+        val parsed = LauncherStore.parseBackup(backupJson).getOrThrow()
+        assertTrue(parsed.appearance.homeSpacerEnabled)
+        assertEquals(35, parsed.appearance.homeSpacerHeightPct)
+        assertEquals(AppIconPosition.LEFT, parsed.appearance.appIconPosition)
+        assertEquals(AppIconMode.ONLINE_PACK, parsed.appearance.appIconMode)
+        assertEquals(OnlineIconPack.ARCTICONS, parsed.appearance.appIconOnlinePack)
+        assertTrue(parsed.appearance.appIconUseAccent)
+        assertEquals(WidgetKind.GOOGLE_SEARCH, parsed.widgets.first().kind)
+
+        // AppKey round-trip for primary vs multi-profile (Knox / Dual Messenger)
+        val primary = AppEntry("TG", "org.telegram.messenger", "", userSerial = 0L)
+        val work = AppEntry("TG", "org.telegram.messenger", "", userSerial = 10L, isWorkProfile = true)
+        assertEquals("org.telegram.messenger", primary.key)
+        assertEquals("org.telegram.messenger|10", work.key)
+        assertEquals("org.telegram.messenger" to 10L, AppEntry.parseKey(work.key))
+
+        // Online appfilter.xml parser
+        val sampleXml = """
+            <resources>
+                <item component="ComponentInfo{org.telegram.messenger/org.telegram.ui.LaunchActivity}" drawable="telegram" />
+                <item drawable="spotify" component="ComponentInfo{com.spotify.music/com.spotify.music.MainActivity}" />
+            </resources>
+        """.trimIndent()
+        val parsedMap = AppIconManager.parseAppFilterXml(sampleXml)
+        assertEquals("telegram", parsedMap["org.telegram.messenger"])
+        assertEquals("spotify", parsedMap["com.spotify.music"])
+
+        // Open-Meteo parser
+        val sampleWeather = """
+            {
+              "current": {"temperature_2m": 14.6, "apparent_temperature": 12.2, "weather_code": 61, "wind_speed_10m": 18.4},
+              "daily": {"time": ["2026-12-16","2026-12-17"], "temperature_2m_min": [9.1, 7.2], "temperature_2m_max": [16.3, 13.8], "weather_code": [61, 0]}
+            }
+        """.trimIndent()
+        val snap = WeatherRepository.parseForecastJson(sampleWeather, "Москва", nowMs = 1000L)
+        assertEquals(15, snap.tempC)
+        assertEquals(12, snap.feelsLikeC)
+        assertEquals(2, snap.daily.size)
+        assertEquals("дождь", WeatherRepository.describeWmo(snap.weatherCode))
+
+        // Human-readable AI error parser (503)
+        L10n.apply(AppLanguage.RU)
+        val err503 = AiClient.parseApiError(503, """{"error":{"message":"Service Unavailable"}}""")
+        assertTrue(err503.contains("перегружена"))
+
+        // Custom widget is always last and named "Кастомный"; legacy icon modes map cleanly
+        assertEquals(WidgetKind.HTML_CUSTOM, WidgetKind.entries.last())
+        assertEquals("Кастомный", WidgetKind.HTML_CUSTOM.label)
+        assertEquals(AppIconMode.MONOCHROME, AppIconMode.parseLegacy("MONOCHROME_NATIVE"))
+        assertEquals(AppIconMode.MONOCHROME, AppIconMode.parseLegacy("MONOCHROME_FORCED"))
     }
 }

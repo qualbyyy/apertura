@@ -1,5 +1,6 @@
 package dev.qualbyy.drdlauncher
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.WallpaperManager
@@ -12,6 +13,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.LauncherApps
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.RenderEffect
@@ -65,15 +67,18 @@ import dev.qualbyy.drdlauncher.data.DoubleTapAction
 import dev.qualbyy.drdlauncher.data.HomeAlignment
 import dev.qualbyy.drdlauncher.data.LauncherStore
 import dev.qualbyy.drdlauncher.data.NotificationBadgeStyle
+import dev.qualbyy.drdlauncher.data.PinnedShortcutEntry
 import dev.qualbyy.drdlauncher.data.ScrollDirection
 import dev.qualbyy.drdlauncher.data.SmartSearch
 import dev.qualbyy.drdlauncher.data.SurfaceStyle
 import dev.qualbyy.drdlauncher.data.SwipeDownAction
+import dev.qualbyy.drdlauncher.data.WeatherRepository
 import dev.qualbyy.drdlauncher.data.WidgetItem
 import dev.qualbyy.drdlauncher.data.WidgetKind
 import dev.qualbyy.drdlauncher.data.WidgetPlacement
 import dev.qualbyy.drdlauncher.data.WidgetSpan
 import dev.qualbyy.drdlauncher.ui.AlphabetScrubberView
+import dev.qualbyy.drdlauncher.ui.AppIconManager
 import dev.qualbyy.drdlauncher.ui.Ds
 import dev.qualbyy.drdlauncher.ui.FontManager
 import dev.qualbyy.drdlauncher.ui.Haptics
@@ -101,6 +106,8 @@ class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var store: LauncherStore
     private lateinit var appRepo: AppRepository
+    private lateinit var iconManager: AppIconManager
+    private lateinit var weatherRepo: WeatherRepository
     private val aiClient = AiClient()
     private lateinit var appWidgetManager: AppWidgetManager
     private lateinit var appWidgetHost: AppWidgetHost
@@ -143,9 +150,12 @@ class MainActivity : AppCompatActivity() {
     private var safeBottomPx = 0
     private var loadedWallpaperPath = ""
     private var loadedWallpaperMtime = -1L
+    private var editingWidgetId: String? = null
+    private var pendingDeleteWidgetId: String? = null
+    private var widgetEditBar: View? = null
 
     /** Live references to Home pinned-app TextViews for zero-flicker notification badge updates. */
-    private val pinnedLabelViews = mutableMapOf<String, Pair<TextView, String>>()
+    private val pinnedLabelViews = mutableMapOf<String, Triple<TextView, String, Boolean>>()
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -174,6 +184,22 @@ class MainActivity : AppCompatActivity() {
         val cb = pendingPhotoCallback
         pendingPhotoCallback = null
         if (uri != null) cb?.invoke(uri)
+    }
+
+    private var pendingLocationCallback: ((Boolean) -> Unit)? = null
+    private val requestLocationLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val cb = pendingLocationCallback
+        pendingLocationCallback = null
+        cb?.invoke(granted)
+    }
+
+    private fun requestCoarseLocation(onResult: (Boolean) -> Unit) {
+        if (weatherRepo.hasLocationPermission()) {
+            onResult(true)
+            return
+        }
+        pendingLocationCallback = onResult
+        requestLocationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
     }
 
     private var pendingFontCallback: ((Uri) -> Unit)? = null
@@ -331,6 +357,8 @@ class MainActivity : AppCompatActivity() {
 
         store = LauncherStore(this)
         appRepo = AppRepository(this)
+        iconManager = AppIconManager(this, store, appRepo)
+        weatherRepo = WeatherRepository(this)
         appWidgetManager = AppWidgetManager.getInstance(this)
         appWidgetHost = AppWidgetHost(this, APPWIDGET_HOST_ID)
         val initAppearance = store.getAppearance()
@@ -379,7 +407,10 @@ class MainActivity : AppCompatActivity() {
                     store = store,
                     item = item,
                     allApps = allApps,
-                    onLaunchApp = { app -> appRepo.launch(app.packageName, app.activityName, app.userSerial) },
+                    iconManager = iconManager,
+                    scope = scope,
+                    onLaunchApp = { app -> launchAppEntry(app) },
+                    onLongClickApp = { app -> openAppActions(app, fromDrawer = false) },
                     onEditWidget = { openWidgetStudio(item) }
                 )
             },
@@ -387,6 +418,14 @@ class MainActivity : AppCompatActivity() {
             appWidgetManager = appWidgetManager,
             onJsPromptRequest = { title, def, cb ->
                 sheetHost.showJsPromptSheet(store, title, def, cb)
+            },
+            iconManager = iconManager,
+            weatherRepo = weatherRepo,
+            onLongPressCompactWidget = { item ->
+                editingWidgetId = item.id
+                pendingDeleteWidgetId = null
+                if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else rebuildPages()
+                syncWidgetEditBar()
             }
         )
 
@@ -403,6 +442,7 @@ class MainActivity : AppCompatActivity() {
         rebuildPages()
         registerSystemListeners()
         refreshAppsAsync(rebuildHome = true)
+        handlePinShortcutIntent(intent)
 
         if (!store.isOnboardingDone()) {
             rootContainer.post { launchOnboarding() }
@@ -413,6 +453,7 @@ class MainActivity : AppCompatActivity() {
                 when {
                     onboardingContainer.visibility == View.VISIBLE -> activeOnboarding?.handleBack()
                     sheetHost.isOpen -> sheetHost.handleBack()
+                    editingWidgetId != null -> clearWidgetEditMode()
                     drawerOpen -> toggleDrawer(false)
                     viewPager.currentItem != 0 -> viewPager.setCurrentItem(0, true)
                 }
@@ -422,6 +463,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (handlePinShortcutIntent(intent)) return
         if (onboardingContainer.visibility == View.VISIBLE) return
         if (sheetHost.isOpen) sheetHost.dismiss()
         if (drawerOpen) toggleDrawer(false)
@@ -430,6 +472,104 @@ class MainActivity : AppCompatActivity() {
         if (isResumed && viewPager.currentItem != 0) {
             viewPager.setCurrentItem(0, true)
         }
+    }
+
+    private fun handlePinShortcutIntent(intent: Intent?): Boolean {
+        if (intent?.action != LauncherApps.ACTION_CONFIRM_PIN_SHORTCUT) return false
+        val la = getSystemService(LauncherApps::class.java) ?: return false
+        val req = runCatching { la.getPinItemRequest(intent) }.getOrNull() ?: return false
+        if (req.requestType != LauncherApps.PinItemRequest.REQUEST_TYPE_SHORTCUT) return false
+        val info = req.shortcutInfo ?: return false
+        val accepted = runCatching { req.accept() }.getOrDefault(false)
+        if (!accepted) return false
+        val serial = appRepo.getUserSerial(info.userHandle)
+        val label = (info.shortLabel ?: info.longLabel ?: info.id).toString()
+        val entry = PinnedShortcutEntry(
+            id = info.id,
+            packageName = info.`package`,
+            label = label,
+            userSerial = serial
+        )
+        store.addPinnedShortcut(entry)
+        val pinned = store.getPinnedPackages().toMutableList()
+        if (entry.key !in pinned) {
+            pinned.add(entry.key)
+            store.setPinnedPackages(pinned)
+        }
+        applyAppTransforms(rawApps)
+        rebuildPages()
+        Toast.makeText(this, "ярлык «$label» добавлен", Toast.LENGTH_SHORT).show()
+        return true
+    }
+
+    private fun launchAppEntry(app: AppEntry) {
+        if (app.shortcutId.isNotBlank()) {
+            val sc = store.getPinnedShortcuts().firstOrNull { it.key == app.key }
+            if (sc != null) appRepo.launchPinnedShortcut(sc)
+        } else {
+            appRepo.launch(app.packageName, app.activityName, app.userSerial)
+        }
+    }
+
+    private fun openAppActions(app: AppEntry, fromDrawer: Boolean) {
+        val pinnedKeys = store.getPinnedPackages()
+        val pinned = app.key in pinnedKeys || app.packageName in pinnedKeys
+        val alias = store.getAppAliases()[app.key] ?: store.getAppAliases()[app.packageName] ?: ""
+        val shortcuts = if (app.shortcutId.isBlank()) appRepo.getShortcuts(app.packageName, app.userSerial) else emptyList()
+        val canUninstall = app.shortcutId.isBlank() && appRepo.canUninstall(app.packageName, app.userSerial)
+        sheetHost.showAppActionSheet(
+            store = store,
+            app = app,
+            isPinned = pinned,
+            currentAlias = alias,
+            shortcuts = shortcuts,
+            canUninstall = canUninstall,
+            onLaunchShortcut = { sc ->
+                if (fromDrawer) toggleDrawer(false)
+                appRepo.launchShortcut(sc)
+            },
+            onPickCustomIcon = { onPicked ->
+                launchPhotoPicker { uri ->
+                    val path = store.importIconPng(uri, app.key)
+                    if (path != null) {
+                        iconManager.invalidateCache()
+                        onPicked(path)
+                    } else {
+                        Toast.makeText(this, "не удалось импортировать иконку", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onUninstall = {
+                if (app.shortcutId.isNotBlank()) {
+                    store.removePinnedShortcut(app.key)
+                    store.setPinnedPackages(store.getPinnedPackages().filterNot { it == app.key })
+                    applyAppTransforms(rawApps)
+                    rebuildPages()
+                } else {
+                    runCatching { startActivity(appRepo.buildUninstallIntent(app)) }
+                }
+            },
+            onAppDetails = {
+                runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", app.packageName, null)
+                        }
+                    )
+                }
+            },
+            onChanged = {
+                iconManager.invalidateCache()
+                applyAppTransforms(rawApps)
+                val appCfg = store.getAppearance()
+                val pal = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appCfg)
+                if (fromDrawer) {
+                    applyDrawerTheme(appCfg, pal)
+                    submitDrawerList(searchInput.text.toString(), appCfg, pal)
+                }
+                refreshHomePageOnly()
+            }
+        )
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -476,6 +616,9 @@ class MainActivity : AppCompatActivity() {
         runCatching {
             WallpaperManager.getInstance(this)
                 .addOnColorsChangedListener(wallpaperColorsListener, Handler(Looper.getMainLooper()))
+        }
+        appRepo.registerLauncherCallback {
+            runOnUiThread { refreshAppsAsync(rebuildHome = true) }
         }
         AperturaNotificationService.addListener(notificationListener)
     }
@@ -629,6 +772,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         renderer.destroyWebViews(viewPager)
         AperturaNotificationService.removeListener(notificationListener)
+        appRepo.unregisterLauncherCallback()
         runCatching { unregisterReceiver(packageReceiver) }
         runCatching {
             WallpaperManager.getInstance(this).removeOnColorsChangedListener(wallpaperColorsListener)
@@ -685,15 +829,27 @@ class MainActivity : AppCompatActivity() {
         rawApps = raw
         val aliases = store.getAppAliases()
         val hidden = store.getHiddenPackages()
-        allApps = raw.map { entry ->
-            val alias = aliases[entry.packageName]
+        val shortcutEntries = store.getPinnedShortcuts().map { sc ->
+            AppEntry(
+                label = sc.label,
+                packageName = sc.packageName,
+                activityName = "",
+                userSerial = sc.userSerial,
+                isWorkProfile = sc.userSerial != 0L,
+                shortcutId = sc.id
+            )
+        }
+        allApps = (raw + shortcutEntries).map { entry ->
+            val alias = aliases[entry.key] ?: aliases[entry.packageName]
             if (alias != null) entry.copy(label = alias) else entry
         }.sortedBy { it.label.lowercase() }
-        visibleApps = allApps.filterNot { it.packageName in hidden }
+        visibleApps = allApps.filterNot { it.key in hidden || it.packageName in hidden }
         val pinnedSet = store.getPinnedPackages().toSet()
         if (pinnedSet.isNotEmpty() && visibleApps.isNotEmpty()) {
             val labelMap = buildMap {
-                visibleApps.filter { it.packageName in pinnedSet }.forEach { put(it.packageName, it.label) }
+                visibleApps.filter { it.key in pinnedSet || it.packageName in pinnedSet }.forEach {
+                    put(it.key, it.label)
+                }
             }
             if (labelMap.isNotEmpty()) store.savePinnedLabelCache(labelMap)
         }
@@ -822,6 +978,308 @@ class MainActivity : AppCompatActivity() {
         flow.start(safeTopPx, safeBottomPx)
     }
 
+    private fun clearWidgetEditMode() {
+        if (editingWidgetId == null && widgetEditBar == null) return
+        editingWidgetId = null
+        pendingDeleteWidgetId = null
+        syncWidgetEditBar()
+        if (viewPager.currentItem == 0) refreshHomePageOnly() else rebuildPages()
+    }
+
+    private fun cycleWidgetDimensions(item: WidgetItem): Pair<Int, Int> {
+        val presets = listOf(1 to 1, 2 to 1, 2 to 2, 3 to 2, 4 to 2, 4 to 3, 4 to 4)
+        val cur = item.effectiveCols to item.effectiveRows
+        val idx = presets.indexOf(cur)
+        return presets[(idx + 1) % presets.size]
+    }
+
+    /** Clean accent selection border + real drag-and-drop with an accent drop-target square. */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun wrapTileEditOverlay(
+        card: View,
+        item: WidgetItem,
+        grid: GridLayout,
+        groupWidgets: List<WidgetItem>,
+        myIndex: Int,
+        appearance: AppearanceConfig,
+        palette: ResolvedPalette
+    ): View {
+        val holder = FrameLayout(this)
+        holder.addView(
+            card,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        val accentFill = (0x38 shl 24) or (palette.accent and 0x00FFFFFF)
+        val borderView = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(0x18FFFFFF)
+                setStroke(dp(2), palette.accent)
+            }
+        }
+        holder.addView(
+            borderView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var dragging = false
+        var targetIndex = myIndex
+        var dropIndicator: View? = null
+        val slop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+
+        fun ensureDropIndicator(): View {
+            dropIndicator?.let { return it }
+            val v = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    setColor(accentFill)
+                    setStroke(dp(2), palette.accent)
+                }
+                elevation = dp(4).toFloat()
+            }
+            rootContainer.addView(v, FrameLayout.LayoutParams(1, 1))
+            dropIndicator = v
+            return v
+        }
+
+        fun clearDropIndicator() {
+            dropIndicator?.let { rootContainer.removeView(it) }
+            dropIndicator = null
+        }
+
+        fun updateDropTarget(dragCenterX: Float, dragCenterY: Float) {
+            val rootLoc = IntArray(2)
+            rootContainer.getLocationOnScreen(rootLoc)
+            val childLoc = IntArray(2)
+            var bestIdx = myIndex
+            var bestDist = Float.MAX_VALUE
+            var bestLeft = 0
+            var bestTop = 0
+            var bestW = holder.width
+            var bestH = holder.height
+
+            val count = minOf(grid.childCount, groupWidgets.size)
+            for (i in 0 until count) {
+                val child = grid.getChildAt(i)
+                child.getLocationOnScreen(childLoc)
+                val cx = childLoc[0] + child.width / 2f
+                val cy = childLoc[1] + child.height / 2f
+                val dx = dragCenterX - cx
+                val dy = dragCenterY - cy
+                val d = dx * dx + dy * dy
+                if (d < bestDist) {
+                    bestDist = d
+                    bestIdx = i
+                    bestLeft = childLoc[0] - rootLoc[0]
+                    bestTop = childLoc[1] - rootLoc[1]
+                    bestW = child.width
+                    bestH = child.height
+                }
+            }
+            if (bestIdx != targetIndex) {
+                targetIndex = bestIdx
+                Haptics.tick(holder)
+            }
+            val ind = ensureDropIndicator()
+            ind.layoutParams = FrameLayout.LayoutParams(bestW, bestH).apply {
+                leftMargin = bestLeft
+                topMargin = bestTop
+            }
+            ind.requestLayout()
+        }
+
+        borderView.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    dragging = false
+                    targetIndex = myIndex
+                    holder.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downRawX
+                    val dy = ev.rawY - downRawY
+                    if (!dragging && (abs(dx) > slop || abs(dy) > slop)) {
+                        dragging = true
+                        holder.elevation = dp(16).toFloat()
+                        holder.alpha = 0.85f
+                        holder.bringToFront()
+                    }
+                    if (dragging) {
+                        holder.translationX = dx
+                        holder.translationY = dy
+                        val loc = IntArray(2)
+                        holder.getLocationOnScreen(loc)
+                        updateDropTarget(loc[0] + holder.width / 2f, loc[1] + holder.height / 2f)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    holder.parent?.requestDisallowInterceptTouchEvent(false)
+                    clearDropIndicator()
+                    holder.translationX = 0f
+                    holder.translationY = 0f
+                    holder.elevation = 0f
+                    holder.alpha = 1f
+                    if (dragging && targetIndex != myIndex && targetIndex in groupWidgets.indices) {
+                        val ids = groupWidgets.map { it.id }.toMutableList()
+                        val movedId = ids.removeAt(myIndex)
+                        ids.add(targetIndex, movedId)
+                        store.reorderPlacementGroup(item.placement, ids)
+                        Haptics.confirm(holder)
+                        if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else rebuildPages()
+                        syncWidgetEditBar()
+                    }
+                    dragging = false
+                    true
+                }
+                else -> false
+            }
+        }
+        return holder
+    }
+
+    /** Spacious bottom Metro action bar for inline widget editing (large >=48dp touch targets for any tile size). */
+    private fun syncWidgetEditBar() {
+        widgetEditBar?.let { rootContainer.removeView(it) }
+        widgetEditBar = null
+        val id = editingWidgetId ?: return
+        val item = store.getWidgets().firstOrNull { it.id == id } ?: run {
+            editingWidgetId = null
+            return
+        }
+        val appearance = store.getAppearance()
+        val palette = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appearance)
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            isFocusable = true
+            setBackgroundColor(palette.sheetBg)
+            setPadding(dp(16), dp(10), dp(16), safeBottomPx + dp(12))
+            elevation = dp(12).toFloat()
+        }
+
+        // Top hairline
+        bar.addView(View(this).apply {
+            setBackgroundColor(palette.accent)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2)).apply {
+                bottomMargin = dp(8)
+            }
+        })
+
+        // Header: widget title + current WxH + Done
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "${item.title.ifBlank { L10n.kindLabel(item.kind) }}  ·  ${item.effectiveCols}×${item.effectiveRows}"
+            Ds.applyMicro(this, appearance, palette.sheetInkSecondary)
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        header.addView(TextView(this).apply {
+            text = "✓ ${L10n.done}"
+            Ds.applyLabel(this, appearance, palette.accent, 13f)
+            minimumHeight = dp(44)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, 0, 0)
+            setOnClickListener {
+                Haptics.tick(it)
+                clearWidgetEditMode()
+            }
+        })
+        bar.addView(header)
+
+        // Spacious action row with >=48dp buttons
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        fun barBtn(label: String, tint: Int = palette.sheetInk, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            Ds.applyLabel(this, appearance, tint, 13.5f)
+            gravity = Gravity.CENTER
+            minimumHeight = dp(Ds.TOUCH_MIN_DP)
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(if (palette.isLightBackdrop) 0x10000000 else 0x14FFFFFF)
+                setStroke(1, palette.sheetHairline)
+            }
+            layoutParams = LinearLayout.LayoutParams(0, dp(Ds.TOUCH_MIN_DP), 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                Haptics.tick(it)
+                onClick()
+            }
+        }
+
+        actions.addView(barBtn("${item.effectiveCols}×${item.effectiveRows} ↘", tint = palette.accent) {
+            val (nextC, nextR) = cycleWidgetDimensions(item)
+            store.upsertWidget(
+                item.copy(
+                    spanCols = nextC,
+                    spanRows = nextR,
+                    span = WidgetSpan.fromDimensions(nextC, nextR)
+                )
+            )
+            if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else rebuildPages()
+            syncWidgetEditBar()
+        })
+        actions.addView(barBtn("меню") {
+            editingWidgetId = null
+            pendingDeleteWidgetId = null
+            syncWidgetEditBar()
+            openWidgetStudio(item)
+        })
+        val isConfirmDel = pendingDeleteWidgetId == item.id
+        actions.addView(
+            barBtn(if (isConfirmDel) "точно?" else "✕", tint = 0xFFD92B2B.toInt()) {
+                if (pendingDeleteWidgetId == item.id) {
+                    if (item.kind == WidgetKind.SYSTEM_WIDGET && item.appWidgetId >= 0) {
+                        runCatching { appWidgetHost.deleteAppWidgetId(item.appWidgetId) }
+                    }
+                    store.deleteWidget(item.id)
+                    editingWidgetId = null
+                    pendingDeleteWidgetId = null
+                    syncWidgetEditBar()
+                    rebuildPages()
+                } else {
+                    pendingDeleteWidgetId = item.id
+                    syncWidgetEditBar()
+                }
+            }.apply {
+                (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+            }
+        )
+
+        bar.addView(actions)
+        rootContainer.addView(
+            bar,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        )
+        widgetEditBar = bar
+    }
+
     private fun openCommandMenu(initialTab: Int = 0) {
         sheetHost.showSettingsHub(
             store = store,
@@ -829,6 +1287,9 @@ class MainActivity : AppCompatActivity() {
             scope = scope,
             renderer = renderer,
             allApps = allApps,
+            iconManager = iconManager,
+            weatherRepo = weatherRepo,
+            onRequestLocation = ::requestCoarseLocation,
             onPickPhoto = ::launchPhotoPicker,
             onPickFont = ::launchFontPicker,
             onPickTextFile = ::launchTextFilePicker,
@@ -842,11 +1303,17 @@ class MainActivity : AppCompatActivity() {
             onScrimChanged = { alpha -> wallpaperScrim.alpha = alpha },
             onAppearanceChanged = {
                 val appCfg = store.getAppearance()
+                val prevLang = L10n.currentCode()
                 L10n.apply(appCfg.language)
                 Haptics.strength = appCfg.hapticStrength
+                iconManager.invalidateCache()
                 applyFullscreen()
                 syncBackdropBlur()
                 rebuildPages()
+                if (L10n.currentCode() != prevLang && sheetHost.isOpen) {
+                    sheetHost.dismiss()
+                    openCommandMenu(initialTab = 5)
+                }
             },
             onWidgetsChanged = { applyAppTransforms(rawApps); rebuildPages() },
             onRelaunchOnboarding = { launchOnboarding() },
@@ -865,6 +1332,8 @@ class MainActivity : AppCompatActivity() {
             renderer = renderer,
             installedApps = allApps,
             existing = existing,
+            weatherRepo = weatherRepo,
+            onRequestLocation = ::requestCoarseLocation,
             onPickPhoto = ::launchPhotoPicker,
             onPickTextFile = ::launchTextFilePicker,
             onExportHtml = ::exportHtmlFile,
@@ -969,14 +1438,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun takeMiniWidgetsWithinSlots(allWidgets: List<WidgetItem>, slotLimit: Int): List<WidgetItem> {
         val minis = allWidgets.filter { it.placement == WidgetPlacement.MINI }
-        val maxHalfSlots = slotLimit * 2
+        val maxUnits = (slotLimit * 4).coerceAtLeast(4)
         val result = mutableListOf<WidgetItem>()
-        var usedHalfSlots = 0
+        var usedUnits = 0
         for (w in minis) {
-            val weight = w.span.halfSlots
-            if (result.isEmpty() || usedHalfSlots + weight <= maxHalfSlots) {
+            val weight = w.slotUnits
+            if (result.isEmpty() || usedUnits + weight <= maxUnits) {
                 result.add(w)
-                usedHalfSlots += weight
+                usedUnits += weight
             } else {
                 break
             }
@@ -1043,22 +1512,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun formatPinnedLabel(baseLabel: String, packageName: String, style: NotificationBadgeStyle): String {
+    private fun formatPinnedLabel(
+        baseLabel: String,
+        packageName: String,
+        style: NotificationBadgeStyle,
+        alignment: HomeAlignment = HomeAlignment.LEFT
+    ): String {
         if (style == NotificationBadgeStyle.OFF) return baseLabel
         val count = AperturaNotificationService.notificationCounts[packageName] ?: 0
         if (count <= 0) return baseLabel
+        val onLeft = alignment == HomeAlignment.RIGHT
         return when (style) {
-            NotificationBadgeStyle.DOT -> "$baseLabel  •"
-            NotificationBadgeStyle.COUNT -> "$baseLabel  · $count"
+            NotificationBadgeStyle.DOT -> if (onLeft) "•  $baseLabel" else "$baseLabel  •"
+            NotificationBadgeStyle.COUNT -> if (onLeft) "$count ·  $baseLabel" else "$baseLabel  · $count"
             NotificationBadgeStyle.OFF -> baseLabel
         }
     }
 
     private fun refreshPinnedBadgesInPlace() {
-        val style = store.getAppearance().notificationBadgeStyle
-        pinnedLabelViews.forEach { (pkg, pair) ->
-            val (tv, baseLabel) = pair
-            tv.text = formatPinnedLabel(baseLabel, pkg, style)
+        val appearance = store.getAppearance()
+        val palette = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appearance)
+        pinnedLabelViews.forEach { (pkg, triple) ->
+            val (tv, baseLabel, isWork) = triple
+            val formatted = formatPinnedLabel(baseLabel, pkg, appearance.notificationBadgeStyle, appearance.homeAlignment)
+            tv.text = if (isWork) Ds.withWorkBadge(this, formatted, palette.inkPrimary) else formatted
         }
     }
 
@@ -1176,44 +1653,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupDrawer() {
         drawerAdapter = AppListAdapter(
+            iconManager = iconManager,
+            scope = scope,
             onClickApp = { app ->
                 Haptics.tick(appListView)
                 toggleDrawer(false)
-                appRepo.launch(app.packageName, app.activityName, app.userSerial)
+                launchAppEntry(app)
             },
             onLongClickApp = { app ->
                 Haptics.longPress(appListView)
-                val pinned = app.packageName in store.getPinnedPackages()
-                val alias = store.getAppAliases()[app.packageName] ?: ""
-                val shortcuts = appRepo.getShortcuts(app.packageName, app.userSerial)
-                sheetHost.showAppActionSheet(
-                    store = store,
-                    app = app,
-                    isPinned = pinned,
-                    currentAlias = alias,
-                    shortcuts = shortcuts,
-                    onLaunchShortcut = { sc ->
-                        toggleDrawer(false)
-                        appRepo.launchShortcut(sc)
-                    },
-                    onAppDetails = {
-                        runCatching {
-                            startActivity(
-                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                    data = Uri.fromParts("package", app.packageName, null)
-                                }
-                            )
-                        }
-                    },
-                    onChanged = {
-                        applyAppTransforms(rawApps)
-                        val appCfg = store.getAppearance()
-                        val pal = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appCfg)
-                        applyDrawerTheme(appCfg, pal)
-                        submitDrawerList(searchInput.text.toString(), appCfg, pal)
-                        refreshHomePageOnly()
-                    }
-                )
+                openAppActions(app, fromDrawer = true)
             },
             onClickCalc = { result ->
                 Haptics.confirm(appListView)
@@ -1360,6 +1809,14 @@ class MainActivity : AppCompatActivity() {
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
 
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                if (editingWidgetId != null) {
+                    clearWidgetEditMode()
+                    return true
+                }
+                return false
+            }
+
             override fun onLongPress(e: MotionEvent) {
                 Haptics.longPress(root)
                 openCommandMenu()
@@ -1375,7 +1832,7 @@ class MainActivity : AppCompatActivity() {
         })
         root.setOnTouchListener { _, ev -> gestureDetector.onTouchEvent(ev) }
 
-        // Top area: fine-grained 4-column half-step grid (0.5x0.5 = 1x1 unit, 1x1 = 2x2 units, etc.)
+        // Top area: 4-column unit grid (1x1..4x4). Row spec has NO vertical weight so WRAP_CONTENT GridLayout never collapses rows to 0px.
         if (miniWidgets.isNotEmpty()) {
             val cols = 4
             val grid = GridLayout(this).apply {
@@ -1385,21 +1842,24 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
             }
-            val totalHalfSlots = miniWidgets.sumOf { it.span.halfSlots }
+            val totalUnits = miniWidgets.sumOf { it.slotUnits }
             val needsTallerCard = appearance.surfaceStyle != SurfaceStyle.BORDERLESS ||
                 miniWidgets.any { it.kind == WidgetKind.PHOTO || it.kind == WidgetKind.HTML_CUSTOM }
             val unitHeight = when {
-                totalHalfSlots >= 10 -> dp(if (needsTallerCard) 46 else 40)
-                else -> dp(if (needsTallerCard) 58 else 48)
+                totalUnits >= 12 -> dp(if (needsTallerCard) 46 else 40)
+                else -> dp(if (needsTallerCard) 56 else 48)
             }
             val gap = dp(4)
-            val placements = packGridSlots(miniWidgets.map { it.span }, cols)
+            val placements = packGridDimensions(miniWidgets.map { it.effectiveCols to it.effectiveRows }, cols)
 
             miniWidgets.forEachIndexed { idx, item ->
                 val slot = placements[idx]
-                val card = renderer.buildView(item)
+                val rawCard = renderer.buildView(item)
+                val card = if (editingWidgetId == item.id) {
+                    wrapTileEditOverlay(rawCard, item, grid, miniWidgets, idx, appearance, palette)
+                } else rawCard
                 val params = GridLayout.LayoutParams(
-                    GridLayout.spec(slot.row, slot.rowSpan, slot.rowSpan.toFloat()),
+                    GridLayout.spec(slot.row, slot.rowSpan),
                     GridLayout.spec(slot.col, slot.colSpan, slot.colSpan.toFloat())
                 ).apply {
                     width = 0
@@ -1411,18 +1871,29 @@ class MainActivity : AppCompatActivity() {
             root.addView(grid)
         }
 
-        // Breathing space for wallpaper / personal photo
-        root.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        })
+        // Breathing space / configurable center spacer for wallpaper (never crushes pinnedScroll)
+        val useCustomSpacer = appearance.homeSpacerEnabled && appearance.homeSpacerHeightPct > 0
+        if (useCustomSpacer) {
+            val hPx = (resources.displayMetrics.heightPixels * (appearance.homeSpacerHeightPct.coerceIn(5, 45) / 100f)).toInt()
+            root.addView(View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, hPx)
+            })
+        } else {
+            root.addView(View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            })
+        }
 
         // Bottom thumb zone: Pinned apps with instant cached labels on cold start (zero hint flash)
         val pinnedSet = store.getPinnedPackages()
         val cachedLabels = store.getPinnedLabelCache()
         val aliases = store.getAppAliases()
-        val pinnedApps: List<AppEntry> = pinnedSet.mapNotNull { pkg ->
-            visibleApps.firstOrNull { it.packageName == pkg }
-                ?: (aliases[pkg] ?: cachedLabels[pkg])?.let { lbl -> AppEntry(lbl, pkg, "") }
+        val pinnedApps: List<AppEntry> = pinnedSet.mapNotNull { key ->
+            visibleApps.firstOrNull { it.key == key || it.packageName == key }
+                ?: (aliases[key] ?: cachedLabels[key])?.let { lbl ->
+                    val (pkg, serial) = AppEntry.parseKey(key)
+                    AppEntry(lbl, pkg, "", userSerial = serial, isWorkProfile = serial != 0L)
+                }
         }
 
         val alignGravity = when (appearance.homeAlignment) {
@@ -1436,8 +1907,9 @@ class MainActivity : AppCompatActivity() {
             gravity = alignGravity
             setPadding(dp(4), dp(8), dp(4), dp(8))
         }
+        val homeIconTint = if (appearance.appIconUseAccent) palette.accent else palette.inkPrimary
         fun createPinnedAppView(app: AppEntry): TextView {
-            val baseText = formatPinnedLabel(app.label, app.packageName, appearance.notificationBadgeStyle)
+            val baseText = formatPinnedLabel(app.label, app.packageName, appearance.notificationBadgeStyle, appearance.homeAlignment)
             val tv = TextView(this).apply {
                 text = if (app.isWorkProfile) Ds.withWorkBadge(this@MainActivity, baseText, palette.inkPrimary) else baseText
                 Ds.applyAppRow(this, appearance, palette.inkPrimary, isHome = true)
@@ -1448,40 +1920,19 @@ class MainActivity : AppCompatActivity() {
                 if (!palette.isLightBackdrop) {
                     setShadowLayer(8f, 0f, 1.5f, 0x66000000)
                 }
+                iconManager.attachIcon(this, app, appearance, homeIconTint, scope, sizeDp = 22)
                 attachTextPress(nudge = appearance.homeAlignment == HomeAlignment.LEFT && appearance.pinnedColumns == 1)
                 setOnClickListener {
                     Haptics.tick(it)
-                    appRepo.launch(app.packageName, app.activityName, app.userSerial)
+                    launchAppEntry(app)
                 }
                 setOnLongClickListener {
                     Haptics.longPress(it)
-                    val alias = store.getAppAliases()[app.packageName] ?: ""
-                    val shortcuts = appRepo.getShortcuts(app.packageName, app.userSerial)
-                    sheetHost.showAppActionSheet(
-                        store = store,
-                        app = app,
-                        isPinned = true,
-                        currentAlias = alias,
-                        shortcuts = shortcuts,
-                        onLaunchShortcut = { sc -> appRepo.launchShortcut(sc) },
-                        onAppDetails = {
-                            runCatching {
-                                startActivity(
-                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                        data = Uri.fromParts("package", app.packageName, null)
-                                    }
-                                )
-                            }
-                        },
-                        onChanged = {
-                            applyAppTransforms(rawApps)
-                            refreshHomePageOnly()
-                        }
-                    )
+                    openAppActions(app, fromDrawer = false)
                     true
                 }
             }
-            pinnedLabelViews[app.packageName] = tv to app.label
+            pinnedLabelViews[app.packageName] = Triple(tv, app.label, app.isWorkProfile)
             return tv
         }
 
@@ -1503,7 +1954,10 @@ class MainActivity : AppCompatActivity() {
                     store = store,
                     folder = folder,
                     allApps = allApps,
-                    onLaunchApp = { app -> appRepo.launch(app.packageName, app.activityName, app.userSerial) },
+                    iconManager = iconManager,
+                    scope = scope,
+                    onLaunchApp = { app -> launchAppEntry(app) },
+                    onLongClickApp = { app -> openAppActions(app, fromDrawer = false) },
                     onChanged = { refreshHomePageOnly() }
                 )
             }
@@ -1558,8 +2012,12 @@ class MainActivity : AppCompatActivity() {
             private var downY = 0f
 
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val capped = MeasureSpec.makeMeasureSpec(maxPinnedHeight, MeasureSpec.AT_MOST)
-                super.onMeasure(widthMeasureSpec, capped)
+                if (useCustomSpacer) {
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                } else {
+                    val capped = MeasureSpec.makeMeasureSpec(maxPinnedHeight, MeasureSpec.AT_MOST)
+                    super.onMeasure(widthMeasureSpec, capped)
+                }
             }
 
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -1592,7 +2050,20 @@ class MainActivity : AppCompatActivity() {
         }.apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
-            addView(pinnedBox)
+            isFillViewport = useCustomSpacer
+            layoutParams = if (useCustomSpacer) {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            } else {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            addView(
+                pinnedBox,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    if (useCustomSpacer) Gravity.BOTTOM else Gravity.TOP
+                )
+            )
         }
         root.addView(pinnedScroll)
         return root
@@ -1649,13 +2120,16 @@ class MainActivity : AppCompatActivity() {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), safeTopPx + dp(14), dp(18), safeBottomPx + dp(28))
+            setOnClickListener {
+                if (editingWidgetId != null) clearWidgetEditMode()
+            }
             setOnLongClickListener {
                 Haptics.longPress(it)
                 openCommandMenu()
                 true
             }
         }
-        val cols = (appearance.boardColumns.coerceIn(1, 4) * 2).coerceAtMost(8)
+        val cols = appearance.boardColumns.coerceIn(2, 6)
         val grid = GridLayout(this).apply {
             columnCount = cols
             layoutParams = LinearLayout.LayoutParams(
@@ -1663,15 +2137,18 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        val unitHeight = dp((appearance.boardCardHeightDp.coerceIn(48, 220) / 2).coerceAtLeast(28))
+        val unitHeight = dp((appearance.boardCardHeightDp.coerceIn(48, 220) / 2).coerceAtLeast(32))
         val gap = dp(appearance.boardGapDp.coerceIn(0, 16))
-        val placements = packGridSlots(boardWidgets.map { it.span }, cols)
+        val placements = packGridDimensions(boardWidgets.map { it.effectiveCols to it.effectiveRows }, cols)
 
         boardWidgets.forEachIndexed { idx, item ->
             val slot = placements[idx]
-            val card = renderer.buildView(item)
+            val rawCard = renderer.buildView(item)
+            val card = if (editingWidgetId == item.id) {
+                wrapTileEditOverlay(rawCard, item, grid, boardWidgets, idx, appearance, palette)
+            } else rawCard
             val params = GridLayout.LayoutParams(
-                GridLayout.spec(slot.row, slot.rowSpan, slot.rowSpan.toFloat()),
+                GridLayout.spec(slot.row, slot.rowSpan),
                 GridLayout.spec(slot.col, slot.colSpan, slot.colSpan.toFloat())
             ).apply {
                 width = 0
@@ -1752,6 +2229,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private class AppListAdapter(
+        private val iconManager: AppIconManager,
+        private val scope: CoroutineScope,
         private val onClickApp: (AppEntry) -> Unit,
         private val onLongClickApp: (AppEntry) -> Unit,
         private val onClickCalc: (String) -> Unit,
@@ -1812,6 +2291,7 @@ class MainActivity : AppCompatActivity() {
             val ctx = tv.context
             when (val row = rows[position]) {
                 is DrawerRow.Header -> {
+                    tv.setCompoundDrawablesRelative(null, null, null, null)
                     tv.text = row.letter.toString()
                     Ds.applyKicker(tv, appearance, cachedAccentColor)
                     tv.minHeight = 0
@@ -1823,9 +2303,11 @@ class MainActivity : AppCompatActivity() {
                     val app = row.entry
                     Ds.applyAppRow(tv, appearance, cachedInkColor)
                     tv.setPadding(0, 0, 0, 0)
-                    val mark = if (app.packageName in pinned) "  ·" else ""
+                    val mark = if (app.key in pinned || app.packageName in pinned) "  ·" else ""
                     val rawLabel = app.label + mark
                     tv.text = if (app.isWorkProfile) Ds.withWorkBadge(ctx, rawLabel, cachedInkColor) else rawLabel
+                    val iconTint = if (appearance.appIconUseAccent) cachedAccentColor else cachedInkColor
+                    iconManager.attachIcon(tv, app, appearance, iconTint, scope, sizeDp = 20)
                     tv.setOnClickListener { onClickApp(app) }
                     tv.setOnLongClickListener {
                         onLongClickApp(app)
@@ -1833,6 +2315,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 is DrawerRow.Calc -> {
+                    tv.setCompoundDrawablesRelative(null, null, null, null)
                     tv.text = "= ${row.result}   (тап — копировать)"
                     Ds.applyTitle(tv, appearance, cachedAccentColor, 20f)
                     tv.minHeight = Ds.dp(ctx, Ds.TOUCH_MIN_DP)
@@ -1841,6 +2324,7 @@ class MainActivity : AppCompatActivity() {
                     tv.setOnLongClickListener(null)
                 }
                 is DrawerRow.AskAi -> {
+                    tv.setCompoundDrawablesRelative(null, null, null, null)
                     tv.text = "${L10n.askAiPrefix}: «${row.query}»"
                     Ds.applyBody(tv, appearance, cachedMutedColor, 16f)
                     tv.minHeight = Ds.dp(ctx, Ds.TOUCH_MIN_DP)
@@ -1849,6 +2333,7 @@ class MainActivity : AppCompatActivity() {
                     tv.setOnLongClickListener(null)
                 }
                 is DrawerRow.SearchWeb -> {
+                    tv.setCompoundDrawablesRelative(null, null, null, null)
                     tv.text = "${L10n.searchWebPrefix}: «${row.query}»"
                     Ds.applyBody(tv, appearance, cachedMutedColor, 16f)
                     tv.minHeight = Ds.dp(ctx, Ds.TOUCH_MIN_DP)
@@ -1865,8 +2350,11 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val APPWIDGET_HOST_ID = 1024
 
-        /** 2D bin-packing for GridLayout with mixed 1x1, 2x1, 1x2, and 2x2 widget spans. */
-        fun packGridSlots(spans: List<WidgetSpan>, columns: Int): List<GridSlot> {
+        /** 2D bin-packing for GridLayout with arbitrary 1..4 x 1..4 widget spans. */
+        fun packGridSlots(spans: List<WidgetSpan>, columns: Int): List<GridSlot> =
+            packGridDimensions(spans.map { it.colSpan to it.rowSpan }, columns)
+
+        fun packGridDimensions(dims: List<Pair<Int, Int>>, columns: Int): List<GridSlot> {
             val cols = columns.coerceAtLeast(1)
             val occupied = mutableListOf<BooleanArray>()
             fun ensureRow(r: Int) {
@@ -1888,9 +2376,9 @@ class MainActivity : AppCompatActivity() {
                     for (cc in c until c + w) occupied[rr][cc] = true
                 }
             }
-            return spans.map { span ->
-                val w = span.colSpan.coerceAtMost(cols)
-                val h = span.rowSpan
+            return dims.map { (rawW, rawH) ->
+                val w = rawW.coerceIn(1, cols)
+                val h = rawH.coerceAtLeast(1)
                 var placed: GridSlot? = null
                 var r = 0
                 while (placed == null) {

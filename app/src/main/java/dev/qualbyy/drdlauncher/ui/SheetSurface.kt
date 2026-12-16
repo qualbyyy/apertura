@@ -114,7 +114,14 @@ class SheetSurface(
         val revealed = backStack.lastOrNull()
         if (revealed != null) {
             revealed.view.visibility = View.VISIBLE
-            revealed.onReveal?.invoke()
+            val onRev = revealed.onReveal
+            if (onRev != null) {
+                container.post {
+                    if (backStack.lastOrNull() === revealed) {
+                        onRev.invoke()
+                    }
+                }
+            }
         }
     }
 
@@ -578,7 +585,7 @@ class SheetSurface(
         TextView(context).apply {
             this.text = text
             Ds.applyKicker(this, appearance, palette.sheetInkMuted)
-            setPadding(0, dp(18), 0, dp(8))
+            setPadding(0, dp(24), 0, dp(8))
         }
 
     /** Classic two-line Windows Phone / Metrov setting item. */
@@ -694,6 +701,8 @@ class SheetSurface(
         var active = initialIndex.coerceIn(0, (options.size - 1).coerceAtLeast(0))
         val scroll = SmartHorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(24))
             overScrollMode = View.OVER_SCROLL_NEVER
         }
         val row = LinearLayout(context).apply {
@@ -751,6 +760,8 @@ class SheetSurface(
         val wrapper = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val scroll = SmartHorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(24))
             overScrollMode = View.OVER_SCROLL_NEVER
         }
         val row = LinearLayout(context).apply {
@@ -810,6 +821,7 @@ class SheetSurface(
         initial: Float,
         tickStep: Float = 0.10f,
         valueFormatter: (Float) -> String = { "${kotlin.math.round(it * 100f).toInt()}%" },
+        resetValue: Float? = null,
         onChanged: (Float) -> Unit
     ): View {
         val safeMax = if (max > min) max else min + 1f
@@ -914,6 +926,25 @@ class SheetSurface(
 
         row.addView(sliderView)
         row.addView(valueTv)
+        if (resetValue != null) {
+            val clampedReset = resetValue.coerceIn(min, safeMax)
+            row.addView(TextView(context).apply {
+                text = "↺"
+                contentDescription = L10n.reset
+                Ds.applyLabel(this, appearance, palette.sheetInkMuted, 16f)
+                minimumWidth = dp(44)
+                minimumHeight = dp(Ds.TOUCH_MIN_DP)
+                gravity = Gravity.CENTER
+                setPadding(dp(8), 0, 0, 0)
+                setOnClickListener {
+                    Haptics.tick(it)
+                    current = clampedReset
+                    valueTv.text = valueFormatter(current)
+                    sliderView.invalidate()
+                    onChanged(current)
+                }
+            })
+        }
         return row
     }
 

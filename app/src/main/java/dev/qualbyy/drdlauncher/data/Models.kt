@@ -138,6 +138,108 @@ enum class WidgetSize(val label: String, val scale: Float) {
     LARGE("крупный", 1.24f)
 }
 
+enum class BatteryFillSide(val label: String) {
+    LEFT("слева"),
+    RIGHT("справа"),
+    TOP("сверху"),
+    BOTTOM("снизу")
+}
+
+enum class FolderPreviewMode(val label: String) {
+    COMPACT_HEADER("только заголовок"),
+    PREVIEW_LIST("превью списка")
+}
+
+enum class AppIconPosition(val label: String) {
+    OFF("выкл"),
+    LEFT("слева"),
+    RIGHT("справа")
+}
+
+enum class AppIconMode(val label: String) {
+    ORIGINAL("обычные"),
+    MONOCHROME("монохром"),
+    ONLINE_PACK("онлайн-пак");
+
+    companion object {
+        fun parseLegacy(raw: String?): AppIconMode = when (raw) {
+            "MONOCHROME", "MONOCHROME_NATIVE", "MONOCHROME_FORCED" -> MONOCHROME
+            "ONLINE_PACK" -> ONLINE_PACK
+            else -> ORIGINAL
+        }
+    }
+}
+
+enum class OnlineIconPack(val label: String) {
+    LAWNICONS("Lawnicons"),
+    ARCTICONS("Arcticons")
+}
+
+enum class AppIconOverrideMode(val label: String) {
+    INHERIT("как глобально"),
+    ORIGINAL("обычная"),
+    MONOCHROME("монохром"),
+    MONOCHROME_FORCED("принуд. монохром"),
+    ONLINE_PACK("онлайн-пак"),
+    CUSTOM("своя картинка");
+
+    companion object {
+        fun parseLegacy(raw: String?): AppIconOverrideMode = when (raw) {
+            "ORIGINAL" -> ORIGINAL
+            "MONOCHROME", "MONOCHROME_NATIVE" -> MONOCHROME
+            "MONOCHROME_FORCED" -> MONOCHROME_FORCED
+            "ONLINE_PACK" -> ONLINE_PACK
+            "CUSTOM" -> CUSTOM
+            else -> INHERIT
+        }
+    }
+}
+
+data class AppIconOverride(
+    val mode: AppIconOverrideMode = AppIconOverrideMode.INHERIT,
+    val customPath: String = ""
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("mode", mode.name)
+        put("customPath", customPath)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): AppIconOverride = AppIconOverride(
+            mode = AppIconOverrideMode.parseLegacy(obj.optString("mode")),
+            customPath = obj.optString("customPath", "")
+        )
+    }
+}
+
+data class PinnedShortcutEntry(
+    val id: String,
+    val packageName: String,
+    val label: String,
+    val userSerial: Long = 0L,
+    val iconPath: String = ""
+) {
+    val key: String get() = "shortcut:$packageName:$id:$userSerial"
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("packageName", packageName)
+        put("label", label)
+        put("userSerial", userSerial)
+        put("iconPath", iconPath)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): PinnedShortcutEntry = PinnedShortcutEntry(
+            id = obj.optString("id", ""),
+            packageName = obj.optString("packageName", ""),
+            label = obj.optString("label", ""),
+            userSerial = obj.optLong("userSerial", 0L),
+            iconPath = obj.optString("iconPath", "")
+        )
+    }
+}
+
 data class AppearanceConfig(
     val fontProfile: FontProfile = FontProfile.UNBOUNDED,
     val customFontPath: String = "",
@@ -159,23 +261,42 @@ data class AppearanceConfig(
     val notificationBadgeStyle: NotificationBadgeStyle = NotificationBadgeStyle.OFF,
     val schedulePreset: SchedulePreset = SchedulePreset.STANDARD,
     val miniWidgetLimit: Int = 6,
-    val boardColumns: Int = 2,
+    val boardColumns: Int = 4,
     val boardCardHeightDp: Int = 124,
     val boardGapDp: Int = 6,
     val showBoardAddButton: Boolean = true,
     val pinnedColumns: Int = 1,
-    val language: AppLanguage = AppLanguage.SYSTEM
+    val language: AppLanguage = AppLanguage.SYSTEM,
+    val homeSpacerEnabled: Boolean = false,
+    val homeSpacerHeightPct: Int = 25,
+    val appIconPosition: AppIconPosition = AppIconPosition.OFF,
+    val appIconMode: AppIconMode = AppIconMode.ORIGINAL,
+    val appIconNativeFallbackForced: Boolean = true,
+    val appIconForceAllMono: Boolean = false,
+    val appIconOnlinePack: OnlineIconPack = OnlineIconPack.LAWNICONS,
+    val appIconUseAccent: Boolean = false
 )
 
 enum class WidgetSpan(val label: String, val colSpan: Int, val rowSpan: Int, val halfSlots: Int) {
-    HALF_BY_HALF("0.5×0.5", 1, 1, 1),
-    ONE_BY_HALF("1×0.5", 2, 1, 2),
-    ONE_BY_ONE("1×1", 2, 2, 2),
-    TWO_BY_ONE("2×1", 4, 2, 4),
-    ONE_BY_TWO("1×2", 2, 4, 4),
-    TWO_BY_TWO("2×2", 4, 4, 8);
+    HALF_BY_HALF("1×1", 1, 1, 1),
+    ONE_BY_HALF("2×1", 2, 1, 2),
+    ONE_BY_ONE("2×2", 2, 2, 2),
+    TWO_BY_ONE("4×2", 4, 2, 4),
+    ONE_BY_TWO("2×4", 2, 4, 4),
+    TWO_BY_TWO("4×4", 4, 4, 8);
 
     val slotWeight: Int get() = (halfSlots + 1) / 2
+
+    companion object {
+        fun fromDimensions(cols: Int, rows: Int): WidgetSpan = when {
+            cols <= 1 && rows <= 1 -> HALF_BY_HALF
+            cols <= 2 && rows <= 1 -> ONE_BY_HALF
+            cols <= 2 && rows <= 2 -> ONE_BY_ONE
+            cols >= 3 && rows <= 2 -> TWO_BY_ONE
+            cols <= 2 && rows >= 3 -> ONE_BY_TWO
+            else -> TWO_BY_TWO
+        }
+    }
 }
 
 enum class WidgetPlacement {
@@ -192,20 +313,24 @@ enum class WidgetKind(val label: String) {
     PHOTO("Фото"),
     MEDIA("Сейчас играет"),
     AI_CHAT("AI-экран"),
-    HTML_CUSTOM("Код (HTML/CSS/JS)"),
     SYSTEM_WIDGET("Системный виджет"),
-    APP_GRID("Приложения")
+    APP_GRID("Папка приложений"),
+    GOOGLE_SEARCH("Поиск Google"),
+    WEATHER("Погода"),
+    HTML_CUSTOM("Кастомный")
 }
 
 data class AppFolder(
     val id: String = UUID.randomUUID().toString().take(8),
     val name: String,
-    val packages: List<String> = emptyList()
+    val packages: List<String> = emptyList(),
+    val columns: Int = 1
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("name", name)
         put("packages", JSONArray(packages))
+        put("columns", columns.coerceIn(1, 3))
     }
 
     companion object {
@@ -215,7 +340,8 @@ data class AppFolder(
             return AppFolder(
                 id = obj.optString("id", UUID.randomUUID().toString().take(8)),
                 name = obj.optString("name", "Папка"),
-                packages = pkgs
+                packages = pkgs,
+                columns = obj.optInt("columns", 1).coerceIn(1, 3)
             )
         }
     }
@@ -238,8 +364,22 @@ data class WidgetItem(
     val showCover: Boolean = true,
     val tapAppPackage: String = "",
     val span: WidgetSpan = WidgetSpan.ONE_BY_ONE,
-    val appWidgetId: Int = -1
+    val spanCols: Int = span.colSpan,
+    val spanRows: Int = span.rowSpan,
+    val appWidgetId: Int = -1,
+    val batteryFillSide: BatteryFillSide = BatteryFillSide.RIGHT,
+    val folderColumns: Int = 2,
+    val folderExpandable: Boolean = true,
+    val folderPreviewMode: FolderPreviewMode = FolderPreviewMode.PREVIEW_LIST,
+    val weatherCity: String = "",
+    val weatherLat: Double = Double.NaN,
+    val weatherLon: Double = Double.NaN,
+    val weatherUseLocation: Boolean = false
 ) {
+    val effectiveCols: Int get() = spanCols.coerceIn(1, 4)
+    val effectiveRows: Int get() = spanRows.coerceIn(1, 4)
+    val slotUnits: Int get() = effectiveCols * effectiveRows
+
     fun matches(activeMode: ContextMode, schedule: SchedulePreset = SchedulePreset.STANDARD): Boolean {
         val resolved = activeMode.resolved(schedule)
         return modes.isEmpty() || resolved in modes
@@ -262,7 +402,17 @@ data class WidgetItem(
         put("showCover", showCover)
         put("tapAppPackage", tapAppPackage)
         put("span", span.name)
+        put("spanCols", effectiveCols)
+        put("spanRows", effectiveRows)
         put("appWidgetId", appWidgetId)
+        put("batteryFillSide", batteryFillSide.name)
+        put("folderColumns", folderColumns.coerceIn(1, 3))
+        put("folderExpandable", folderExpandable)
+        put("folderPreviewMode", folderPreviewMode.name)
+        put("weatherCity", weatherCity)
+        if (!weatherLat.isNaN()) put("weatherLat", weatherLat)
+        if (!weatherLon.isNaN()) put("weatherLon", weatherLon)
+        put("weatherUseLocation", weatherUseLocation)
     }
 
     companion object {
@@ -285,6 +435,10 @@ data class WidgetItem(
             } else {
                 parsedSize.scale
             }
+            val parsedSpan = runCatching { WidgetSpan.valueOf(obj.optString("span")) }
+                .getOrDefault(WidgetSpan.ONE_BY_ONE)
+            val parsedCols = if (obj.has("spanCols")) obj.optInt("spanCols", parsedSpan.colSpan).coerceIn(1, 4) else parsedSpan.colSpan
+            val parsedRows = if (obj.has("spanRows")) obj.optInt("spanRows", parsedSpan.rowSpan).coerceIn(1, 4) else parsedSpan.rowSpan
             return WidgetItem(
                 id = obj.optString("id", UUID.randomUUID().toString().take(8)),
                 title = obj.optString("title", "Виджет"),
@@ -304,9 +458,20 @@ data class WidgetItem(
                 scale = parsedScale,
                 showCover = obj.optBoolean("showCover", true),
                 tapAppPackage = obj.optString("tapAppPackage", ""),
-                span = runCatching { WidgetSpan.valueOf(obj.optString("span")) }
-                    .getOrDefault(WidgetSpan.ONE_BY_ONE),
-                appWidgetId = obj.optInt("appWidgetId", -1)
+                span = parsedSpan,
+                spanCols = parsedCols,
+                spanRows = parsedRows,
+                appWidgetId = obj.optInt("appWidgetId", -1),
+                batteryFillSide = runCatching { BatteryFillSide.valueOf(obj.optString("batteryFillSide")) }
+                    .getOrDefault(BatteryFillSide.RIGHT),
+                folderColumns = obj.optInt("folderColumns", 2).coerceIn(1, 3),
+                folderExpandable = obj.optBoolean("folderExpandable", true),
+                folderPreviewMode = runCatching { FolderPreviewMode.valueOf(obj.optString("folderPreviewMode")) }
+                    .getOrDefault(FolderPreviewMode.PREVIEW_LIST),
+                weatherCity = obj.optString("weatherCity", ""),
+                weatherLat = if (obj.has("weatherLat")) obj.optDouble("weatherLat", Double.NaN) else Double.NaN,
+                weatherLon = if (obj.has("weatherLon")) obj.optDouble("weatherLon", Double.NaN) else Double.NaN,
+                weatherUseLocation = obj.optBoolean("weatherUseLocation", false)
             )
         }
     }
@@ -322,8 +487,29 @@ data class AppEntry(
     val packageName: String,
     val activityName: String,
     val userSerial: Long = 0L,
-    val isWorkProfile: Boolean = false
-)
+    val isWorkProfile: Boolean = false,
+    val shortcutId: String = ""
+) {
+    /** Stable key preserving primary-profile compatibility (bare packageName) while distinguishing multi-user profiles & shortcuts. */
+    val key: String
+        get() = when {
+            shortcutId.isNotBlank() -> "shortcut:$packageName:$shortcutId:$userSerial"
+            userSerial == 0L -> packageName
+            else -> "$packageName|$userSerial"
+        }
+
+    companion object {
+        fun parseKey(raw: String): Pair<String, Long> {
+            val trimmed = raw.trim()
+            val idx = trimmed.lastIndexOf('|')
+            if (idx > 0) {
+                val serial = trimmed.substring(idx + 1).toLongOrNull()
+                if (serial != null) return trimmed.substring(0, idx) to serial
+            }
+            return trimmed to 0L
+        }
+    }
+}
 
 data class ChatMessage(
     val role: String,
