@@ -488,6 +488,14 @@ class AiClient {
                - DRD.launchAppByName(query) -> boolean (smart fuzzy/translit launch)
                - DRD.openUrl(url) -> boolean (opens external http/https link in browser; normal <a href="https://..."> links also open externally)
                - DRD.getStorage(k) / DRD.setStorage(k, v)
+               - DRD.getMedia() / DRD.mediaPlayPause() / DRD.mediaNext() / DRD.mediaPrev()
+               - DRD.getWeather() -> cached JSON {city, tempC, feelsLikeC, windKmh, weatherCode, daily}
+               - DRD.getScreenTime() -> JSON {granted, totalMinutes, formatted, topApps:[{label,minutes}]}
+               - DRD.getCalendarEvents(daysAhead) -> JSON array [{title,startMs,endMs,allDay,location,source}]
+               - DRD.getChecklist(widgetId) / DRD.toggleChecklistItem(widgetId, index)
+               - DRD.convert(query) -> JSON {value, copyValue, meta} (math, currency & unit converter)
+               - DRD.getNotificationsCount() -> JSON {total, packages}
+               - DRD.copyToClipboard(text) / DRD.showNotice(text) / DRD.haptic()
                - DRD.getNextAlarm() -> '{"time":"07:30","timestamp":...}' or '{}'
                - DRD.getMedia() -> '{"title":"...","artist":"...","isPlaying":true,"hasSession":true}'
                - DRD.haptic() -> triggers subtle tactile tick

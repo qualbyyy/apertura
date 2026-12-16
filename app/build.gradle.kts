@@ -11,8 +11,8 @@ android {
         applicationId = "dev.qualbyy.drdlauncher"
         minSdk = 28
         targetSdk = 35
-        versionCode = 4
-        versionName = "4.0"
+        versionCode = 5
+        versionName = "5.0"
     }
 
     buildTypes {

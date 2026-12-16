@@ -510,4 +510,41 @@ class WidgetLogicTest {
         L10n.apply(AppLanguage.RU)
         assertEquals("дождь", WeatherRepository.describeWmo(61))
     }
+
+    @Test
+    fun v5NewWidgetKindsAndModulesRoundTripInJsonAndBackup() {
+        val v5Kinds = listOf(
+            WidgetKind.CALENDAR_GRID,
+            WidgetKind.SCREEN_TIME,
+            WidgetKind.CHECKLIST,
+            WidgetKind.MUSIC_HUB,
+            WidgetKind.GALLERY,
+            WidgetKind.CALENDAR,
+            WidgetKind.NOTES_HUB
+        )
+        val widgets = v5Kinds.mapIndexed { idx, kind ->
+            WidgetItem(
+                id = "v5_$idx",
+                title = kind.label,
+                placement = if (idx < 3) WidgetPlacement.MINI else WidgetPlacement.FULLSCREEN,
+                kind = kind,
+                body = if (kind == WidgetKind.CHECKLIST) "[x] done\n[ ] todo" else ""
+            )
+        }
+        widgets.forEach { w ->
+            assertEquals(w, WidgetItem.fromJson(w.toJson()))
+        }
+        val json = LauncherStore.serializeBackup(
+            appearance = AppearanceConfig(),
+            mode = ContextMode.AUTO,
+            pinned = emptyList(),
+            aliases = emptyMap(),
+            hidden = emptySet(),
+            scrimAlpha = 0.28f,
+            widgets = widgets
+        )
+        val parsed = LauncherStore.parseBackup(json).getOrThrow()
+        assertEquals(widgets, parsed.widgets)
+        assertEquals(WidgetKind.HTML_CUSTOM, WidgetKind.entries.last())
+    }
 }

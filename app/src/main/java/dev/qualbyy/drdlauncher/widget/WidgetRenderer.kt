@@ -24,7 +24,10 @@ import android.os.Looper
 import android.provider.AlarmClock
 import android.provider.Settings
 import android.speech.RecognizerIntent
+import android.text.Editable
+import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.SizeF
 import android.util.TypedValue
 import android.view.GestureDetector
@@ -58,17 +61,28 @@ import dev.qualbyy.drdlauncher.data.AppEntry
 import dev.qualbyy.drdlauncher.data.AppRepository
 import dev.qualbyy.drdlauncher.data.AppearanceConfig
 import dev.qualbyy.drdlauncher.data.BatteryFillSide
+import dev.qualbyy.drdlauncher.data.CalendarRepository
 import dev.qualbyy.drdlauncher.data.ChatMessage
+import dev.qualbyy.drdlauncher.data.CurrencyRepository
 import dev.qualbyy.drdlauncher.data.FolderPreviewMode
 import dev.qualbyy.drdlauncher.data.LauncherStore
+import dev.qualbyy.drdlauncher.data.LocalAudioRepository
+import dev.qualbyy.drdlauncher.data.MediaGalleryRepository
+import dev.qualbyy.drdlauncher.data.NotesStore
 import dev.qualbyy.drdlauncher.data.SurfaceStyle
 import dev.qualbyy.drdlauncher.data.TimerState
+import dev.qualbyy.drdlauncher.data.UsageStatsRepository
 import dev.qualbyy.drdlauncher.data.WeatherRepository
 import dev.qualbyy.drdlauncher.data.WeatherSnapshot
 import dev.qualbyy.drdlauncher.data.WidgetAlign
 import dev.qualbyy.drdlauncher.data.WidgetItem
 import dev.qualbyy.drdlauncher.data.WidgetKind
 import dev.qualbyy.drdlauncher.data.WidgetPlacement
+import dev.qualbyy.drdlauncher.module.CalendarModuleView
+import dev.qualbyy.drdlauncher.module.GalleryModuleView
+import dev.qualbyy.drdlauncher.module.MusicModuleView
+import dev.qualbyy.drdlauncher.module.NotesModuleView
+import dev.qualbyy.drdlauncher.ui.SheetSurface
 import dev.qualbyy.drdlauncher.ui.AiProviderIconDrawable
 import dev.qualbyy.drdlauncher.ui.AppIconManager
 import dev.qualbyy.drdlauncher.ui.Ds
@@ -108,7 +122,22 @@ class WidgetRenderer(
     private val onJsPromptRequest: ((title: String, defaultValue: String, onResult: (String?) -> Unit) -> Unit)? = null,
     private val iconManager: AppIconManager? = null,
     private val weatherRepo: WeatherRepository? = null,
+    private val usageRepo: UsageStatsRepository? = null,
+    private val currencyRepo: CurrencyRepository? = null,
+    private val calendarRepo: CalendarRepository? = null,
+    private val localAudio: LocalAudioRepository? = null,
+    private val galleryRepo: MediaGalleryRepository? = null,
+    private val notesStore: NotesStore? = null,
+    private val sheetSurface: SheetSurface? = null,
     private val onRequestLocation: (((Boolean) -> Unit) -> Unit)? = null,
+    private val onRequestAudioPermission: (((Boolean) -> Unit) -> Unit)? = null,
+    private val onRequestImagesPermission: (((Boolean) -> Unit) -> Unit)? = null,
+    private val onRequestCalendarPermission: (((Boolean) -> Unit) -> Unit)? = null,
+    private val onOpenModule: ((WidgetKind) -> Unit)? = null,
+    private val onEditChecklist: ((WidgetItem) -> Unit)? = null,
+    private val onAskAiPrompt: ((String) -> Unit)? = null,
+    private val onWallpaperChangedFromModule: (() -> Unit)? = null,
+    private val onPinSmartWidget: ((WidgetItem, Boolean) -> Unit)? = null,
     private val onLongPressCompactWidget: ((WidgetItem) -> Unit)? = null
 ) {
     private val density = context.resources.displayMetrics.density
@@ -117,8 +146,9 @@ class WidgetRenderer(
     var safeTopPx: Int = dp(40)
     var safeBottomPx: Int = dp(24)
 
-    /** In-memory AI session history so rebuildPages() never wipes the active chat. */
+    /** In-memory AI session history & draft input so rebuildPages() never wipes active chat or typed text. */
     private val aiChatHistory = mutableListOf<ChatMessage>()
+    private var aiDraftText: String = ""
     private var pendingAiPrompt: String? = null
 
     /** Live AppWidgetHostView cache keyed by appWidgetId so resizes/moves/edits never reset system widget state. */
@@ -181,6 +211,155 @@ class WidgetRenderer(
             WidgetKind.APP_GRID -> buildAppGrid(item, isCompact, isPreview, appearance, palette)
             WidgetKind.GOOGLE_SEARCH -> buildGoogleSearch(item, isCompact, isPreview, appearance, palette)
             WidgetKind.WEATHER -> buildWeather(item, isCompact, isPreview, appearance, palette)
+            WidgetKind.CALENDAR_GRID -> ExtraWidgets.buildCalendarGrid(
+                context = context,
+                item = item,
+                isCompact = isCompact,
+                isPreview = isPreview,
+                appearance = appearance,
+                palette = palette,
+                safeTopPx = safeTopPx,
+                safeBottomPx = safeBottomPx,
+                onTap = {
+                    if (!launchCustomTapApp(item)) onOpenModule?.invoke(WidgetKind.CALENDAR)
+                },
+                onLongPress = { triggerWidgetLongPress(it, item, isCompact) }
+            )
+            WidgetKind.SCREEN_TIME -> ExtraWidgets.buildScreenTime(
+                context = context,
+                item = item,
+                isCompact = isCompact,
+                isPreview = isPreview,
+                appearance = appearance,
+                palette = palette,
+                usageRepo = usageRepo,
+                scope = scope,
+                safeTopPx = safeTopPx,
+                safeBottomPx = safeBottomPx,
+                onTapCompact = {
+                    if (!launchCustomTapApp(item)) onOpenModule?.invoke(WidgetKind.SCREEN_TIME)
+                },
+                onLaunchApp = { pkg -> appRepo.launch(pkg) },
+                onLongPress = { triggerWidgetLongPress(it, item, isCompact) }
+            )
+            WidgetKind.CHECKLIST -> ExtraWidgets.buildChecklist(
+                context = context,
+                item = item,
+                isCompact = isCompact,
+                isPreview = isPreview,
+                appearance = appearance,
+                palette = palette,
+                store = store,
+                safeTopPx = safeTopPx,
+                safeBottomPx = safeBottomPx,
+                onEditChecklist = { latest -> onEditChecklist?.invoke(latest) ?: onEditWidget(latest) },
+                onLongPress = { triggerWidgetLongPress(it, item, isCompact) }
+            )
+            WidgetKind.MUSIC_HUB -> if (isCompact) {
+                buildModuleLauncherCard(item, L10n.kindLabel(WidgetKind.MUSIC_HUB), "▶", isPreview, appearance, palette)
+            } else {
+                MusicModuleView.build(
+                    context = context,
+                    isPreview = isPreview,
+                    appearance = appearance,
+                    palette = palette,
+                    localAudio = localAudio ?: LocalAudioRepository(context),
+                    sheet = sheetSurface,
+                    scope = scope,
+                    safeTopPx = safeTopPx,
+                    safeBottomPx = safeBottomPx,
+                    onRequestAudioPermission = { cb -> onRequestAudioPermission?.invoke(cb) ?: cb(false) },
+                    onLongPress = { triggerWidgetLongPress(it, item, false) }
+                )
+            }
+            WidgetKind.GALLERY -> if (isCompact) {
+                buildModuleLauncherCard(item, L10n.kindLabel(WidgetKind.GALLERY), "⊞", isPreview, appearance, palette)
+            } else {
+                GalleryModuleView.build(
+                    context = context,
+                    isPreview = isPreview,
+                    appearance = appearance,
+                    palette = palette,
+                    store = store,
+                    galleryRepo = galleryRepo ?: MediaGalleryRepository(context),
+                    sheet = sheetSurface,
+                    scope = scope,
+                    safeTopPx = safeTopPx,
+                    safeBottomPx = safeBottomPx,
+                    onRequestImagesPermission = { cb -> onRequestImagesPermission?.invoke(cb) ?: cb(false) },
+                    onWallpaperApplied = { onWallpaperChangedFromModule?.invoke() },
+                    onPinPhotoWidget = { title, imagePath ->
+                        onPinSmartWidget?.invoke(
+                            WidgetItem(
+                                title = title,
+                                placement = WidgetPlacement.MINI,
+                                kind = WidgetKind.PHOTO,
+                                imagePath = imagePath
+                            ),
+                            true
+                        )
+                    },
+                    onLongPress = { triggerWidgetLongPress(it, item, false) }
+                )
+            }
+            WidgetKind.CALENDAR -> if (isCompact) {
+                ExtraWidgets.buildCalendarGrid(
+                    context = context,
+                    item = item,
+                    isCompact = true,
+                    isPreview = isPreview,
+                    appearance = appearance,
+                    palette = palette,
+                    safeTopPx = safeTopPx,
+                    safeBottomPx = safeBottomPx,
+                    onTap = {
+                        if (!launchCustomTapApp(item)) onOpenModule?.invoke(WidgetKind.CALENDAR)
+                    },
+                    onLongPress = { triggerWidgetLongPress(it, item, true) }
+                )
+            } else {
+                CalendarModuleView.build(
+                    context = context,
+                    isPreview = isPreview,
+                    appearance = appearance,
+                    palette = palette,
+                    calendarRepo = calendarRepo ?: CalendarRepository(context),
+                    sheet = sheetSurface,
+                    scope = scope,
+                    safeTopPx = safeTopPx,
+                    safeBottomPx = safeBottomPx,
+                    onRequestCalendarPermission = { cb -> onRequestCalendarPermission?.invoke(cb) ?: cb(false) },
+                    onLongPress = { triggerWidgetLongPress(it, item, false) }
+                )
+            }
+            WidgetKind.NOTES_HUB -> if (isCompact) {
+                buildModuleLauncherCard(item, L10n.kindLabel(WidgetKind.NOTES_HUB), "≡", isPreview, appearance, palette)
+            } else {
+                NotesModuleView.build(
+                    context = context,
+                    isPreview = isPreview,
+                    appearance = appearance,
+                    palette = palette,
+                    store = store,
+                    notesStore = notesStore ?: NotesStore(context),
+                    sheet = sheetSurface,
+                    safeTopPx = safeTopPx,
+                    safeBottomPx = safeBottomPx,
+                    onAskAi = { prompt -> onAskAiPrompt?.invoke(prompt) },
+                    onPinNoteWidget = { title, body ->
+                        onPinSmartWidget?.invoke(
+                            WidgetItem(
+                                title = title,
+                                placement = WidgetPlacement.MINI,
+                                kind = WidgetKind.NOTE,
+                                body = body
+                            ),
+                            true
+                        )
+                    },
+                    onLongPress = { triggerWidgetLongPress(it, item, false) }
+                )
+            }
         }.also { view ->
             if (!isPreview) {
                 if (isCompact) {
@@ -1187,11 +1366,16 @@ class WidgetRenderer(
             }
         }.apply {
             isVerticalScrollBarEnabled = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            defaultFocusHighlightEnabled = false
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
                 .apply { topMargin = dp(12); bottomMargin = dp(12) }
         }
         val messagesBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            defaultFocusHighlightEnabled = false
         }
         scroll.addView(messagesBox)
         root.addView(scroll)
@@ -1200,6 +1384,15 @@ class WidgetRenderer(
         var typingJob: kotlinx.coroutines.Job? = null
         var viewDetached = false
         var autoFollowScroll = true
+
+        fun scrollToBottomNoFocus() {
+            scroll.post {
+                if (!viewDetached) {
+                    val targetY = (messagesBox.height - scroll.height).coerceAtLeast(0)
+                    scroll.scrollTo(0, targetY)
+                }
+            }
+        }
         scroll.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
             if (scrollY < oldScrollY && scroll.canScrollVertically(1)) {
                 autoFollowScroll = false
@@ -1256,9 +1449,7 @@ class WidgetRenderer(
                             pos = (pos + step).coerceAtMost(full.length)
                             tv.text = full.substring(0, pos)
                             if (autoFollowScroll) {
-                                scroll.post {
-                                    if (!viewDetached && autoFollowScroll) scroll.fullScroll(View.FOCUS_DOWN)
-                                }
+                                scrollToBottomNoFocus()
                             }
                             delay(14L)
                         }
@@ -1272,7 +1463,7 @@ class WidgetRenderer(
                     setPadding(0, dp(4), 0, dp(8))
                 })
             }
-            scroll.post { if (!viewDetached) scroll.fullScroll(View.FOCUS_DOWN) }
+            scrollToBottomNoFocus()
         }
         renderMessages()
 
@@ -1284,11 +1475,22 @@ class WidgetRenderer(
 
         val input = EditText(context).apply {
             hint = L10n.aiInputHint
+            if (aiDraftText.isNotEmpty()) {
+                setText(aiDraftText)
+                setSelection(aiDraftText.length)
+            }
             Ds.applyBody(this, appearance, palette.inkPrimary, 15f)
             setHintTextColor(palette.inkMuted)
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             defaultFocusHighlightEnabled = false
-            imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            imeOptions = EditorInfo.IME_ACTION_NONE or
+                EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+                EditorInfo.IME_FLAG_NO_FULLSCREEN
+            privateImeOptions = "nm"
+            isVerticalScrollBarEnabled = true
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 setColor(if (palette.isLightBackdrop) 0x18000000 else 0x1AFFFFFF)
@@ -1296,6 +1498,13 @@ class WidgetRenderer(
             }
             setPadding(dp(14), dp(12), dp(14), dp(12))
             maxLines = 4
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    aiDraftText = s?.toString() ?: ""
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1361,6 +1570,7 @@ class WidgetRenderer(
             val prompt = input.text.toString().trim()
             if (prompt.isEmpty() || busy) return@setOnClickListener
             Haptics.confirm(it)
+            aiDraftText = ""
             input.setText("")
             submitChatPrompt(prompt)
         }
@@ -1373,6 +1583,7 @@ class WidgetRenderer(
                 return@setOnClickListener
             }
             Haptics.confirm(it)
+            aiDraftText = ""
             input.setText("")
             setBusy(true)
             aiChatHistory.add(ChatMessage("user", "${L10n.t("виджет", "widget")}: $prompt"))
@@ -1506,7 +1717,18 @@ class WidgetRenderer(
                 }
             }
             webViewClient = WidgetDesignBridge.createAssetInterceptor(context, appearance)
-            val bridge = DrdJsBridge(context, item.id, store, appRepo, aiClient, scope) { webViewRef.get() }
+            val bridge = DrdJsBridge(
+                context = context,
+                widgetId = item.id,
+                store = store,
+                appRepo = appRepo,
+                aiClient = aiClient,
+                scope = scope,
+                weatherRepo = weatherRepo,
+                usageRepo = usageRepo,
+                calendarRepo = calendarRepo,
+                currencyRepo = currencyRepo
+            ) { webViewRef.get() }
             addJavascriptInterface(bridge, "DRD")
             if (!isPreview) {
                 setOnLongClickListener {
@@ -2325,6 +2547,43 @@ class WidgetRenderer(
                 }
             } else {
                 refreshWeather(force = true)
+            }
+        }
+        return root
+    }
+
+    private fun buildModuleLauncherCard(
+        item: WidgetItem,
+        label: String,
+        glyph: String,
+        isPreview: Boolean,
+        appearance: AppearanceConfig,
+        palette: ResolvedPalette
+    ): View {
+        val (root, content) = cardContainer(item, true, isPreview, appearance, palette)
+        val scale = item.scale.coerceIn(0.65f, 1.75f)
+        val hGrav = horizontalGravity(item.align)
+        content.addView(TextView(context).apply {
+            text = glyph
+            Ds.applyMetric(this, appearance, palette.accent, 22f * scale)
+            gravity = hGrav
+            applyAdaptiveShadow(appearance, palette)
+        })
+        content.addView(TextView(context).apply {
+            text = label
+            Ds.applyTitle(this, appearance, palette.inkPrimary, 16f * scale.coerceIn(0.75f, 1.35f))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = hGrav
+            setPadding(0, dp(3), 0, 0)
+            applyAdaptiveShadow(appearance, palette)
+        })
+        if (!isPreview) {
+            root.setOnClickListener {
+                Haptics.tick(it)
+                if (!launchCustomTapApp(item)) {
+                    onOpenModule?.invoke(item.kind)
+                }
             }
         }
         return root

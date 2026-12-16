@@ -483,6 +483,13 @@ enum class WidgetKind {
     APP_GRID,
     GOOGLE_SEARCH,
     WEATHER,
+    CALENDAR_GRID,
+    SCREEN_TIME,
+    CHECKLIST,
+    MUSIC_HUB,
+    GALLERY,
+    CALENDAR,
+    NOTES_HUB,
     HTML_CUSTOM;
 
     val label: String
@@ -697,14 +704,33 @@ data class TimerState(
     val isRunning: Boolean = false
 )
 
+data class MediaSessionSummary(
+    val packageName: String,
+    val title: String,
+    val isPlaying: Boolean
+)
+
 data class MediaState(
     val title: String = "",
     val artist: String = "",
+    val album: String = "",
     val isPlaying: Boolean = false,
     val packageName: String = "",
     val hasSession: Boolean = false,
-    val albumArt: android.graphics.Bitmap? = null
-)
+    val albumArt: android.graphics.Bitmap? = null,
+    val durationMs: Long = 0L,
+    val positionMs: Long = 0L,
+    val positionUpdateTimeMs: Long = 0L,
+    val playbackSpeed: Float = 1f,
+    val sessions: List<MediaSessionSummary> = emptyList()
+) {
+    fun estimatedPositionMs(nowElapsedRealtimeMs: Long): Long {
+        if (durationMs <= 0L) return positionMs.coerceAtLeast(0L)
+        if (!isPlaying || positionUpdateTimeMs <= 0L) return positionMs.coerceIn(0L, durationMs)
+        val delta = ((nowElapsedRealtimeMs - positionUpdateTimeMs).coerceAtLeast(0L) * playbackSpeed).toLong()
+        return (positionMs + delta).coerceIn(0L, durationMs)
+    }
+}
 
 enum class AiIconPreset {
     AUTO,

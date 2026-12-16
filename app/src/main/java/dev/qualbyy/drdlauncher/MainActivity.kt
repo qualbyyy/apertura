@@ -27,6 +27,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
@@ -65,15 +66,23 @@ import dev.qualbyy.drdlauncher.data.AperturaNotificationService
 import dev.qualbyy.drdlauncher.data.AppEntry
 import dev.qualbyy.drdlauncher.data.AppRepository
 import dev.qualbyy.drdlauncher.data.AppearanceConfig
+import dev.qualbyy.drdlauncher.data.CalendarRepository
+import dev.qualbyy.drdlauncher.data.ChecklistLogic
+import dev.qualbyy.drdlauncher.data.ConversionResult
+import dev.qualbyy.drdlauncher.data.CurrencyRepository
 import dev.qualbyy.drdlauncher.data.DoubleTapAction
 import dev.qualbyy.drdlauncher.data.HomeAlignment
 import dev.qualbyy.drdlauncher.data.LauncherStore
+import dev.qualbyy.drdlauncher.data.LocalAudioRepository
+import dev.qualbyy.drdlauncher.data.MediaGalleryRepository
+import dev.qualbyy.drdlauncher.data.NotesStore
 import dev.qualbyy.drdlauncher.data.NotificationBadgeStyle
 import dev.qualbyy.drdlauncher.data.PinnedShortcutEntry
 import dev.qualbyy.drdlauncher.data.ScrollDirection
 import dev.qualbyy.drdlauncher.data.SmartSearch
 import dev.qualbyy.drdlauncher.data.SurfaceStyle
 import dev.qualbyy.drdlauncher.data.SwipeDownAction
+import dev.qualbyy.drdlauncher.data.UsageStatsRepository
 import dev.qualbyy.drdlauncher.data.WeatherRepository
 import dev.qualbyy.drdlauncher.data.WidgetItem
 import dev.qualbyy.drdlauncher.data.WidgetKind
@@ -93,6 +102,7 @@ import dev.qualbyy.drdlauncher.ui.OverlaySheetHost
 import dev.qualbyy.drdlauncher.ui.ResolvedPalette
 import dev.qualbyy.drdlauncher.ui.SheetSurface
 import dev.qualbyy.drdlauncher.ui.WallpaperThemeEngine
+import dev.qualbyy.drdlauncher.ui.attachSpringPress
 import dev.qualbyy.drdlauncher.ui.attachTextPress
 import dev.qualbyy.drdlauncher.widget.WidgetRenderer
 import kotlinx.coroutines.CoroutineScope
@@ -112,6 +122,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var appRepo: AppRepository
     private lateinit var iconManager: AppIconManager
     private lateinit var weatherRepo: WeatherRepository
+    private lateinit var currencyRepo: CurrencyRepository
+    private lateinit var usageRepo: UsageStatsRepository
+    private lateinit var calendarRepo: CalendarRepository
+    private lateinit var localAudio: LocalAudioRepository
+    private lateinit var galleryRepo: MediaGalleryRepository
+    private lateinit var notesStore: NotesStore
+    private lateinit var sheetSurface: SheetSurface
     private val aiClient = AiClient()
     private lateinit var appWidgetManager: AppWidgetManager
     private lateinit var appWidgetHost: AppWidgetHost
@@ -154,11 +171,17 @@ class MainActivity : AppCompatActivity() {
     private var safeBottomPx = 0
     private var loadedWallpaperPath = ""
     private var loadedWallpaperMtime = -1L
+    private var lastConfigUiMode = 0
+    private var lastConfigFontScale = 0f
+    private var lastConfigScreenWidthDp = 0
     private var editingWidgetId: String? = null
     private var editingPinnedKey: String? = null
+    private var editingStartedAtMs: Long = 0L
     private var pendingDeleteWidgetId: String? = null
     private var widgetEditBar: View? = null
     private var isDraggingWidget = false
+    private var isRebuildingPages = false
+    private var lastSelectedPage = 0
     private var activeDropIndicator: View? = null
     private var drawerSpring: SpringAnimation? = null
 
@@ -171,9 +194,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isTypingInInput(): Boolean = currentFocus is EditText
+
     private val wallpaperColorsListener = WallpaperManager.OnColorsChangedListener { _, _ ->
         WallpaperThemeEngine.invalidateCache()
-        rebuildPages()
+        if (isTypingInInput()) return@OnColorsChangedListener
+        if (viewPager.currentItem == 0) refreshHomePageOnly()
+        else if (currentBoardWidgets.isNotEmpty() && viewPager.currentItem == 1) refreshBoardPageOnly()
+        else rebuildPages()
     }
 
     private val notificationListener: () -> Unit = {
@@ -209,6 +237,66 @@ class MainActivity : AppCompatActivity() {
         }
         pendingLocationCallback = onResult
         requestLocationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+    }
+
+    private var pendingAudioPermCallback: ((Boolean) -> Unit)? = null
+    private val requestAudioPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val cb = pendingAudioPermCallback
+        pendingAudioPermCallback = null
+        cb?.invoke(granted)
+    }
+
+    private fun requestAudioPermission(onResult: (Boolean) -> Unit) {
+        if (localAudio.hasAudioPermission()) {
+            onResult(true)
+            return
+        }
+        pendingAudioPermCallback = onResult
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        requestAudioPermLauncher.launch(perm)
+    }
+
+    private var pendingImagesPermCallback: ((Boolean) -> Unit)? = null
+    private val requestImagesPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val cb = pendingImagesPermCallback
+        pendingImagesPermCallback = null
+        cb?.invoke(granted)
+    }
+
+    private fun requestImagesPermission(onResult: (Boolean) -> Unit) {
+        if (galleryRepo.hasImagesPermission()) {
+            onResult(true)
+            return
+        }
+        pendingImagesPermCallback = onResult
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        requestImagesPermLauncher.launch(perm)
+    }
+
+    private var pendingCalendarPermCallback: ((Boolean) -> Unit)? = null
+    private val requestCalendarPermLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
+        val cb = pendingCalendarPermCallback
+        pendingCalendarPermCallback = null
+        cb?.invoke(res.values.any { it })
+    }
+
+    private fun requestCalendarPermission(onResult: (Boolean) -> Unit) {
+        if (calendarRepo.hasReadCalendarPermission() && calendarRepo.hasWriteCalendarPermission()) {
+            onResult(true)
+            return
+        }
+        pendingCalendarPermCallback = onResult
+        requestCalendarPermLauncher.launch(
+            arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)
+        )
     }
 
     private var pendingFontCallback: ((Uri) -> Unit)? = null
@@ -368,6 +456,12 @@ class MainActivity : AppCompatActivity() {
         appRepo = AppRepository(this)
         iconManager = AppIconManager(this, store, appRepo)
         weatherRepo = WeatherRepository(this)
+        currencyRepo = CurrencyRepository(this)
+        usageRepo = UsageStatsRepository(this)
+        calendarRepo = CalendarRepository(this)
+        localAudio = LocalAudioRepository(this)
+        galleryRepo = MediaGalleryRepository(this)
+        notesStore = NotesStore(this)
         appWidgetManager = AppWidgetManager.getInstance(this)
         appWidgetHost = AppWidgetHost(this, APPWIDGET_HOST_ID)
         val initAppearance = store.getAppearance()
@@ -376,9 +470,18 @@ class MainActivity : AppCompatActivity() {
         applyFullscreen()
 
         rootContainer = findViewById(R.id.rootContainer)
+        rootContainer.defaultFocusHighlightEnabled = false
         wallpaperImage = findViewById(R.id.wallpaperImage)
         wallpaperScrim = findViewById(R.id.wallpaperScrim)
         viewPager = findViewById(R.id.viewPager)
+        viewPager.defaultFocusHighlightEnabled = false
+        (viewPager.getChildAt(0) as? RecyclerView)?.apply {
+            defaultFocusHighlightEnabled = false
+            itemAnimator = null
+        }
+        lastConfigUiMode = resources.configuration.uiMode
+        lastConfigFontScale = resources.configuration.fontScale
+        lastConfigScreenWidthDp = resources.configuration.screenWidthDp
         pageIndicator = findViewById(R.id.pageIndicator)
         appDrawer = findViewById(R.id.appDrawer)
         searchInput = findViewById(R.id.searchInput)
@@ -399,7 +502,7 @@ class MainActivity : AppCompatActivity() {
             safeTopProvider = { safeTopPx }
         )
 
-        val sheetSurface = SheetSurface(this, findViewById(R.id.sheetContainer)) { active ->
+        sheetSurface = SheetSurface(this, findViewById(R.id.sheetContainer)) { active ->
             sheetBlurActive = active
             syncBackdropBlur()
         }
@@ -438,11 +541,29 @@ class MainActivity : AppCompatActivity() {
             },
             iconManager = iconManager,
             weatherRepo = weatherRepo,
+            usageRepo = usageRepo,
+            currencyRepo = currencyRepo,
+            calendarRepo = calendarRepo,
+            localAudio = localAudio,
+            galleryRepo = galleryRepo,
+            notesStore = notesStore,
+            sheetSurface = sheetSurface,
             onRequestLocation = ::requestCoarseLocation,
+            onRequestAudioPermission = ::requestAudioPermission,
+            onRequestImagesPermission = ::requestImagesPermission,
+            onRequestCalendarPermission = ::requestCalendarPermission,
+            onOpenModule = ::openModulePage,
+            onEditChecklist = ::openQuickChecklistEditor,
+            onAskAiPrompt = { prompt -> openAiPage(initialPrompt = prompt) },
+            onWallpaperChangedFromModule = { applyWallpaper(); applyFullscreen(); rebuildPages() },
+            onPinSmartWidget = { candidate, allowReplaceSameKind ->
+                placeWidgetSmart(candidate, allowReplaceSameKind)
+            },
             onLongPressCompactWidget = { item ->
                 editingWidgetId = item.id
+                editingStartedAtMs = SystemClock.uptimeMillis()
                 pendingDeleteWidgetId = null
-                if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else rebuildPages()
+                if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else refreshBoardPageOnly()
                 syncWidgetEditBar()
             }
         )
@@ -460,6 +581,7 @@ class MainActivity : AppCompatActivity() {
         rebuildPages()
         registerSystemListeners()
         refreshAppsAsync(rebuildHome = true)
+        handleOAuthRedirectIntent(intent)
         handlePinShortcutIntent(intent)
 
         if (!store.isOnboardingDone()) {
@@ -481,6 +603,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (handleOAuthRedirectIntent(intent)) return
         if (handlePinShortcutIntent(intent)) return
         if (onboardingContainer.visibility == View.VISIBLE) return
         clearWidgetEditMode()
@@ -491,6 +614,22 @@ class MainActivity : AppCompatActivity() {
         if (isResumed && viewPager.currentItem != 0) {
             viewPager.setCurrentItem(0, true)
         }
+    }
+
+    private fun handleOAuthRedirectIntent(intent: Intent?): Boolean {
+        val uri = intent?.data ?: return false
+        if (uri.scheme != "dev.qualbyy.drdlauncher" || uri.host != "oauth2redirect") return false
+        scope.launch {
+            calendarRepo.googleOAuth.handleRedirectUri(uri)
+                .onSuccess {
+                    MetroNotice.show("Google Calendar подключён")
+                    rebuildPages()
+                }
+                .onFailure { err ->
+                    MetroNotice.show(err.message ?: "Ошибка Google OAuth")
+                }
+        }
+        return true
     }
 
     private fun handlePinShortcutIntent(intent: Intent?): Boolean {
@@ -631,11 +770,20 @@ class MainActivity : AppCompatActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        val uiChanged = newConfig.uiMode != lastConfigUiMode ||
+            newConfig.fontScale != lastConfigFontScale ||
+            newConfig.screenWidthDp != lastConfigScreenWidthDp
+        lastConfigUiMode = newConfig.uiMode
+        lastConfigFontScale = newConfig.fontScale
+        lastConfigScreenWidthDp = newConfig.screenWidthDp
+        if (!uiChanged) return
         val appearance = store.getAppearance()
         L10n.apply(appearance.language)
         WallpaperThemeEngine.invalidateCache()
         applyFullscreen()
-        rebuildPages()
+        if (!isTypingInInput()) {
+            rebuildPages()
+        }
     }
 
     override fun onPause() {
@@ -844,6 +992,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         MetroNotice.detach()
+        localAudio.releasePlayer()
         renderer.clearSystemWidgets()
         renderer.destroyWebViews(viewPager)
         AperturaNotificationService.removeListener(notificationListener)
@@ -887,7 +1036,9 @@ class MainActivity : AppCompatActivity() {
                 safeBottomPx = newBottom
                 renderer.safeTopPx = safeTopPx
                 renderer.safeBottomPx = safeBottomPx
-                rebuildPages()
+                if (!isTypingInInput()) {
+                    rebuildPages()
+                }
             }
             appDrawer.setPadding(
                 dp(24),
@@ -942,7 +1093,12 @@ class MainActivity : AppCompatActivity() {
                 submitDrawerList(searchInput.text.toString(), appearance, palette)
             }
             if (rebuildHome || changed) {
-                rebuildPages()
+                if (isTypingInInput()) {
+                    // Never destroy an active fullscreen EditText page while user is typing!
+                    if (viewPager.currentItem == 0) refreshHomePageOnly()
+                } else {
+                    refreshHomePageOnly()
+                }
             }
         }
     }
@@ -1079,7 +1235,9 @@ class MainActivity : AppCompatActivity() {
         editingPinnedKey = null
         pendingDeleteWidgetId = null
         syncWidgetEditBar()
-        if (viewPager.currentItem == 0) refreshHomePageOnly() else rebuildPages()
+        if (viewPager.currentItem == 0) refreshHomePageOnly()
+        else if (currentBoardWidgets.isNotEmpty() && viewPager.currentItem == 1) refreshBoardPageOnly()
+        else rebuildPages()
     }
 
     private fun syncPinnedReorderBar() {
@@ -1481,7 +1639,7 @@ class MainActivity : AppCompatActivity() {
                         ids.add(commitTarget, movedId)
                         store.reorderPlacementGroup(item.placement, ids)
                         Haptics.confirm(holder)
-                        if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else rebuildPages()
+                        if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else refreshBoardPageOnly()
                         syncWidgetEditBar()
                     }
                     true
@@ -1566,6 +1724,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, dp(Ds.TOUCH_MIN_DP), 1f).apply {
                 marginEnd = dp(6)
             }
+            attachSpringPress(0.94f)
             setOnClickListener {
                 Haptics.tick(it)
                 onClick()
@@ -1589,7 +1748,7 @@ class MainActivity : AppCompatActivity() {
                         span = WidgetSpan.fromDimensions(nextC, nextR)
                     )
                 )
-                if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else rebuildPages()
+                if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else refreshBoardPageOnly()
                 syncWidgetEditBar()
             }
         })
@@ -1620,6 +1779,8 @@ class MainActivity : AppCompatActivity() {
         )
 
         bar.addView(actions)
+        bar.alpha = 0f
+        bar.translationY = dp(24).toFloat()
         rootContainer.addView(
             bar,
             FrameLayout.LayoutParams(
@@ -1628,7 +1789,92 @@ class MainActivity : AppCompatActivity() {
                 Gravity.BOTTOM
             )
         )
+        bar.bringToFront()
+        bar.animate().alpha(1f).translationY(0f).setDuration(160).start()
         widgetEditBar = bar
+    }
+
+    /**
+     * Smart widget placement that prevents newly pinned Home widgets from silently disappearing
+     * when Home slots are full, without disturbing existing Home layout.
+     */
+    private fun placeWidgetSmart(candidate: WidgetItem, allowReplaceSameKind: Boolean) {
+        val appearance = store.getAppearance()
+        val all = store.getWidgets()
+        val minis = all.filter { it.placement == WidgetPlacement.MINI }
+        val usedUnits = minis.sumOf { it.slotUnits }
+        val neededUnits = usedUnits + candidate.slotUnits
+        val maxUnits = (appearance.miniWidgetLimit.coerceIn(2, 6) * 4).coerceAtLeast(4)
+
+        // 1. Fits directly on Home
+        if (minis.isEmpty() || neededUnits <= maxUnits) {
+            store.upsertWidget(candidate)
+            rebuildPages()
+            MetroNotice.show(L10n.t("добавлено на главный", "added to home"))
+            return
+        }
+
+        // 2. Fits by gently raising miniWidgetLimit up to 6 without rearranging existing tiles
+        val neededLimit = ((neededUnits + 3) / 4).coerceAtMost(6)
+        if (neededUnits <= neededLimit * 4 && neededLimit > appearance.miniWidgetLimit) {
+            store.saveAppearance(appearance.copy(miniWidgetLimit = neededLimit))
+            store.upsertWidget(candidate)
+            rebuildPages()
+            MetroNotice.show(L10n.t("добавлено на главный", "added to home"))
+            return
+        }
+
+        // 3. Home is genuinely full: offer to update existing same-kind Home widget in-place OR place on Widget Board
+        val existingSame = if (allowReplaceSameKind) {
+            minis.firstOrNull { it.kind == candidate.kind }
+        } else null
+
+        if (existingSame != null) {
+            val palette = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appearance)
+            val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            body.addView(
+                sheetSurface.metroRow(
+                    palette,
+                    appearance,
+                    L10n.t("обновить виджет на главном", "update existing home widget"),
+                    L10n.t("заменит содержимое «${existingSame.title}», расположение не изменится", "updates «${existingSame.title}» in place without shifting layout")
+                ) {
+                    val updated = existingSame.copy(
+                        title = candidate.title,
+                        body = candidate.body.ifBlank { existingSame.body },
+                        imagePath = candidate.imagePath.ifBlank { existingSame.imagePath }
+                    )
+                    store.upsertWidget(updated)
+                    sheetSurface.dismiss()
+                    refreshHomePageOnly()
+                    MetroNotice.show(L10n.t("виджет на главном обновлён", "home widget updated"))
+                }
+            )
+            body.addView(
+                sheetSurface.metroRow(
+                    palette,
+                    appearance,
+                    L10n.t("добавить на доску виджетов", "add to widget board"),
+                    L10n.t("на главном нет свободных слотов — появится на доске", "home is full — adds cleanly to the widget board")
+                ) {
+                    store.upsertWidget(candidate.copy(placement = WidgetPlacement.BOARD))
+                    sheetSurface.dismiss()
+                    rebuildPages()
+                    MetroNotice.show(L10n.t("добавлено на доску виджетов", "added to widget board"))
+                }
+            )
+            sheetSurface.presentPanel(
+                kicker = L10n.t("ГЛАВНЫЙ ЭКРАН ЗАПОЛНЕН", "HOME IS FULL"),
+                title = candidate.title.ifBlank { L10n.kindLabel(candidate.kind) },
+                palette = palette,
+                appearance = appearance,
+                content = body
+            )
+        } else {
+            store.upsertWidget(candidate.copy(placement = WidgetPlacement.BOARD))
+            rebuildPages()
+            MetroNotice.show(L10n.t("на главном нет места — добавлено на доску виджетов", "home is full — added to widget board"))
+        }
     }
 
     private fun openCommandMenu(initialTab: Int = 0) {
@@ -1706,6 +1952,95 @@ class MainActivity : AppCompatActivity() {
         openCommandMenu(initialTab = 4)
     }
 
+    private fun openModulePage(kind: WidgetKind) {
+        val idx = currentFullWidgets.indexOfFirst { it.kind == kind }
+        if (idx >= 0) {
+            val boardOffset = if (currentBoardWidgets.isNotEmpty()) 1 else 0
+            viewPager.setCurrentItem(idx + 1 + boardOffset, true)
+            return
+        }
+        // Not pinned as a carousel page yet: present immediately as full-canvas Metro module
+        val appearance = store.getAppearance()
+        val palette = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appearance)
+        val tempWidget = WidgetItem(
+            title = kind.label,
+            placement = WidgetPlacement.FULLSCREEN,
+            kind = kind
+        )
+        val view = renderer.buildView(tempWidget, isPreview = false).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+        sheetSurface.presentFull(
+            kicker = L10n.modulesSection.uppercase(L10n.locale()),
+            palette = palette,
+            appearance = appearance,
+            headerView = null,
+            bodyView = view,
+            footerActions = listOf(
+                L10n.t("+ на главный свайп", "+ add to pages") to {
+                    store.upsertWidget(tempWidget)
+                    sheetSurface.dismiss(triggerCancel = false)
+                    rebuildPages(jumpToLast = true)
+                    MetroNotice.show(L10n.done)
+                }
+            )
+        )
+    }
+
+    private fun openQuickChecklistEditor(item: WidgetItem) {
+        val appearance = store.getAppearance()
+        val palette = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appearance)
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val newTaskInput = sheetSurface.metroInput(L10n.checklistAddHint, "", palette, appearance)
+        val tasksInput = sheetSurface.metroInput(
+            "[ ] задача 1\n[x] задача 2",
+            item.body,
+            palette,
+            appearance,
+            multiline = true
+        )
+        body.addView(newTaskInput)
+        body.addView(
+            sheetSurface.metroButton("+ добавить пункт", palette, appearance, primary = false) {
+                val txt = newTaskInput.text.toString().trim()
+                if (txt.isNotEmpty()) {
+                    tasksInput.setText(ChecklistLogic.addItem(tasksInput.text.toString(), txt))
+                    newTaskInput.setText("")
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)).apply {
+                    bottomMargin = dp(12)
+                }
+            }
+        )
+        body.addView(tasksInput)
+
+        sheetSurface.presentPanel(
+            kicker = L10n.checklistKicker.uppercase(L10n.locale()),
+            title = item.title.ifBlank { L10n.checklistKicker },
+            palette = palette,
+            appearance = appearance,
+            content = body,
+            footerActions = listOf(
+                L10n.clear to {
+                    val cleaned = ChecklistLogic.clearCompleted(tasksInput.text.toString())
+                    tasksInput.setText(cleaned)
+                },
+                L10n.save to {
+                    val pending = newTaskInput.text.toString().trim()
+                    val finalBody = if (pending.isNotEmpty()) {
+                        ChecklistLogic.addItem(tasksInput.text.toString(), pending)
+                    } else {
+                        ChecklistLogic.serialize(ChecklistLogic.parse(tasksInput.text.toString()))
+                    }
+                    store.upsertWidget(item.copy(body = finalBody))
+                    sheetSurface.dismiss()
+                    if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else rebuildPages()
+                }
+            )
+        )
+    }
+
     private fun openAiPage(initialPrompt: String? = null) {
         if (!initialPrompt.isNullOrBlank()) {
             renderer.queueAiPrompt(initialPrompt)
@@ -1745,7 +2080,11 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPageSelected(position: Int) {
-                if (editingWidgetId != null) clearWidgetEditMode()
+                val pageActuallyChanged = position != lastSelectedPage
+                lastSelectedPage = position
+                if (!isRebuildingPages && pageActuallyChanged && editingWidgetId != null) {
+                    clearWidgetEditMode()
+                }
                 updatePageIndicator(position)
             }
         })
@@ -1834,7 +2173,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshBoardPageOnly() {
+        val adapter = pagesAdapter
+        val appearance = store.getAppearance()
+        val allWidgets = store.getWidgets()
+        val boardWidgets = allWidgets.filter { it.placement == WidgetPlacement.BOARD }
+        val fullWidgets = allWidgets.filter { it.placement == WidgetPlacement.FULLSCREEN }
+
+        if (adapter != null &&
+            appearance.scrollDirection == cachedScrollDirection &&
+            boardWidgets.isNotEmpty() &&
+            currentBoardWidgets.isNotEmpty() &&
+            fullWidgets == currentFullWidgets
+        ) {
+            currentBoardWidgets = boardWidgets
+            val palette = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appearance)
+            adapter.updateBoard(boardWidgets, appearance, palette)
+            adapter.notifyItemChanged(1)
+        } else {
+            rebuildPages()
+        }
+    }
+
     private fun rebuildPages(jumpToLast: Boolean = false) {
+        isRebuildingPages = true
         clearActiveDropIndicator()
         isDraggingWidget = false
         viewPager.isUserInputEnabled = true
@@ -1869,10 +2231,12 @@ class MainActivity : AppCompatActivity() {
         val palette = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appearance)
         val adapter = PagesAdapter(miniWidgets, boardWidgets, fullWidgets, appearance, palette)
         pagesAdapter = adapter
+        lastSelectedPage = targetPage
         viewPager.adapter = adapter
         if (targetPage > 0) {
             viewPager.setCurrentItem(targetPage, jumpToLast)
         }
+        viewPager.post { isRebuildingPages = false }
         updatePageIndicator(targetPage)
     }
 
@@ -1912,6 +2276,12 @@ class MainActivity : AppCompatActivity() {
             val calc = SmartSearch.evaluateCalculator(trimmed)
             if (calc != null) {
                 rows.add(DrawerRow.Calc(trimmed, calc))
+            } else {
+                val defaultCur = if (L10n.currentCode() == "ru") "RUB" else "USD"
+                val conv = SmartSearch.evaluateConversion(trimmed, currencyRepo.getRates(), defaultCur)
+                if (conv != null) {
+                    rows.add(DrawerRow.Convert(trimmed, conv))
+                }
             }
         }
 
@@ -1920,6 +2290,14 @@ class MainActivity : AppCompatActivity() {
         } else {
             visibleApps.filter { SmartSearch.matchesApp(it.label, trimmed) }
         }
+
+        val nativeModules = listOf(
+            WidgetKind.MUSIC_HUB to L10n.kindLabel(WidgetKind.MUSIC_HUB).replaceFirstChar { it.titlecase(L10n.locale()) },
+            WidgetKind.GALLERY to L10n.kindLabel(WidgetKind.GALLERY).replaceFirstChar { it.titlecase(L10n.locale()) },
+            WidgetKind.CALENDAR to L10n.kindLabel(WidgetKind.CALENDAR).replaceFirstChar { it.titlecase(L10n.locale()) },
+            WidgetKind.SCREEN_TIME to L10n.kindLabel(WidgetKind.SCREEN_TIME).replaceFirstChar { it.titlecase(L10n.locale()) },
+            WidgetKind.NOTES_HUB to L10n.kindLabel(WidgetKind.NOTES_HUB).replaceFirstChar { it.titlecase(L10n.locale()) }
+        )
 
         if (trimmed.isEmpty()) {
             var lastLetter: Char? = null
@@ -1933,6 +2311,11 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             matched.forEach { rows.add(DrawerRow.App(it)) }
+            val matchedModules = nativeModules.filter { (_, lbl) -> SmartSearch.matchesApp(lbl, trimmed) }
+            if (matchedModules.isNotEmpty()) {
+                rows.add(DrawerRow.Section(L10n.modulesSection.uppercase(L10n.locale())))
+                matchedModules.forEach { (kind, lbl) -> rows.add(DrawerRow.Module(kind, lbl)) }
+            }
             if (matched.isEmpty()) {
                 rows.add(DrawerRow.AskAi(trimmed))
                 rows.add(DrawerRow.SearchWeb(trimmed))
@@ -2048,6 +2431,11 @@ class MainActivity : AppCompatActivity() {
                     val url = "https://www.google.com/search?q=${Uri.encode(query)}"
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
+            },
+            onClickModule = { kind ->
+                Haptics.tick(appListView)
+                toggleDrawer(false)
+                openModulePage(kind)
             }
         )
         appListView.layoutManager = LinearLayoutManager(this)
@@ -2083,7 +2471,8 @@ class MainActivity : AppCompatActivity() {
                 val appCfg = store.getAppearance()
                 val pal = WallpaperThemeEngine.resolvePalette(this@MainActivity, store.getWallpaperConfig(), appCfg)
                 val matchedApps = submitDrawerList(query, appCfg, pal)
-                if (appCfg.autoLaunchSingle && hasQuery && matchedApps.size == 1) {
+                val hasComputedRow = currentDrawerRows.any { it is DrawerRow.Calc || it is DrawerRow.Convert }
+                if (appCfg.autoLaunchSingle && hasQuery && !hasComputedRow && matchedApps.size == 1) {
                     val only = matchedApps.first()
                     toggleDrawer(false)
                     launchAppEntry(only)
@@ -2126,6 +2515,17 @@ class MainActivity : AppCompatActivity() {
             val pal = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appCfg)
             applyDrawerTheme(appCfg, pal)
             submitDrawerList("", appCfg, pal)
+            if (!currencyRepo.isFresh()) {
+                scope.launch {
+                    currencyRepo.refreshIfStale()
+                    val q = searchInput.text?.toString().orEmpty()
+                    if (drawerOpen && q.isNotBlank()) {
+                        val cfgNow = store.getAppearance()
+                        val palNow = WallpaperThemeEngine.resolvePalette(this@MainActivity, store.getWallpaperConfig(), cfgNow)
+                        submitDrawerList(q, cfgNow, palNow)
+                    }
+                }
+            }
             appDrawer.visibility = View.VISIBLE
             appDrawer.translationY = height * 0.18f
             appDrawer.alpha = 0f
@@ -2183,7 +2583,9 @@ class MainActivity : AppCompatActivity() {
 
             override fun onSingleTapUp(e: MotionEvent): Boolean {
                 if (editingWidgetId != null || editingPinnedKey != null) {
-                    clearWidgetEditMode()
+                    if (SystemClock.uptimeMillis() - editingStartedAtMs > 350L) {
+                        clearWidgetEditMode()
+                    }
                     return true
                 }
                 return false
@@ -2218,7 +2620,12 @@ class MainActivity : AppCompatActivity() {
             }
             val totalUnits = miniWidgets.sumOf { it.slotUnits }
             val needsTallerCard = appearance.surfaceStyle != SurfaceStyle.BORDERLESS ||
-                miniWidgets.any { it.kind == WidgetKind.PHOTO || it.kind == WidgetKind.HTML_CUSTOM }
+                miniWidgets.any {
+                    it.kind == WidgetKind.PHOTO ||
+                        it.kind == WidgetKind.HTML_CUSTOM ||
+                        it.kind == WidgetKind.CALENDAR_GRID ||
+                        it.kind == WidgetKind.CALENDAR
+                }
             val gap = dp(4)
             val placements = packGridDimensions(miniWidgets.map { it.effectiveCols to it.effectiveRows }, cols)
             val totalGridRows = (placements.maxOfOrNull { it.row + it.rowSpan } ?: 1).coerceAtLeast(1)
@@ -2300,7 +2707,7 @@ class MainActivity : AppCompatActivity() {
         val pinnedBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = alignGravity
-            setPadding(dp(4), dp(8), dp(4), dp(8))
+            setPadding(dp(4), dp(8), dp(4), dp(22))
         }
         val homeIconTint = if (appearance.appIconUseAccent) palette.accent else palette.inkPrimary
         fun createPinnedAppView(app: AppEntry): TextView {
@@ -2516,9 +2923,9 @@ class MainActivity : AppCompatActivity() {
             val settingsBtn = buildSubtleHomeSettingsButton(palette)
             pageFrame.addView(
                 settingsBtn,
-                FrameLayout.LayoutParams(dp(44), dp(44), Gravity.BOTTOM or Gravity.END).apply {
-                    marginEnd = dp(10)
-                    bottomMargin = safeBottomPx + dp(6)
+                FrameLayout.LayoutParams(dp(34), dp(34), Gravity.BOTTOM or Gravity.END).apply {
+                    marginEnd = dp(8)
+                    bottomMargin = (safeBottomPx - dp(10)).coerceAtLeast(dp(2))
                 }
             )
         }
@@ -2526,12 +2933,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildSubtleHomeSettingsButton(palette: ResolvedPalette): View {
-        val iconSize = dp(16)
+        val iconSize = dp(12)
         val iconView = object : View(this) {
             private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                 color = palette.inkPrimary
                 style = android.graphics.Paint.Style.STROKE
-                strokeWidth = dp(1).coerceAtLeast(2).toFloat()
+                strokeWidth = dp(1).coerceAtLeast(1).toFloat()
                 strokeCap = android.graphics.Paint.Cap.SQUARE
             }
             override fun onDraw(canvas: android.graphics.Canvas) {
@@ -2542,9 +2949,9 @@ class MainActivity : AppCompatActivity() {
                 val half = iconSize / 2f
                 val left = cx - half
                 val right = cx + half
-                val y1 = cy - half * 0.62f
+                val y1 = cy - half * 0.64f
                 val y2 = cy
-                val y3 = cy + half * 0.62f
+                val y3 = cy + half * 0.64f
                 // Three minimalist horizontal slider lines with subtle notches
                 canvas.drawLine(left, y1, right, y1, paint)
                 canvas.drawLine(left, y2, right, y2, paint)
@@ -2557,10 +2964,11 @@ class MainActivity : AppCompatActivity() {
                 paint.style = android.graphics.Paint.Style.STROKE
             }
         }.apply {
-            alpha = 0.24f
+            alpha = 0.26f
             contentDescription = L10n.settings
             isClickable = true
             isFocusable = true
+            attachSpringPress(0.86f)
             setOnClickListener {
                 Haptics.tick(it)
                 openCommandMenu()
@@ -2624,7 +3032,9 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), safeTopPx + dp(14), dp(18), safeBottomPx + dp(28))
             setOnClickListener {
-                if (editingWidgetId != null) clearWidgetEditMode()
+                if (editingWidgetId != null && SystemClock.uptimeMillis() - editingStartedAtMs > 350L) {
+                    clearWidgetEditMode()
+                }
             }
             setOnLongClickListener {
                 Haptics.longPress(it)
@@ -2667,7 +3077,7 @@ class MainActivity : AppCompatActivity() {
 
     private inner class PagesAdapter(
         private var miniWidgets: List<WidgetItem>,
-        private val boardWidgets: List<WidgetItem>,
+        private var boardWidgets: List<WidgetItem>,
         private val fullWidgets: List<WidgetItem>,
         private var appearance: AppearanceConfig,
         private var palette: ResolvedPalette
@@ -2681,6 +3091,16 @@ class MainActivity : AppCompatActivity() {
             newPalette: ResolvedPalette
         ) {
             miniWidgets = newMini
+            appearance = newAppearance
+            palette = newPalette
+        }
+
+        fun updateBoard(
+            newBoard: List<WidgetItem>,
+            newAppearance: AppearanceConfig,
+            newPalette: ResolvedPalette
+        ) {
+            boardWidgets = newBoard
             appearance = newAppearance
             palette = newPalette
         }
@@ -2725,8 +3145,11 @@ class MainActivity : AppCompatActivity() {
 
     private sealed class DrawerRow {
         data class Calc(val expr: String, val result: String) : DrawerRow()
+        data class Convert(val query: String, val result: ConversionResult) : DrawerRow()
         data class Header(val letter: Char) : DrawerRow()
+        data class Section(val title: String) : DrawerRow()
         data class App(val entry: AppEntry) : DrawerRow()
+        data class Module(val kind: WidgetKind, val label: String) : DrawerRow()
         data class AskAi(val query: String) : DrawerRow()
         data class SearchWeb(val query: String) : DrawerRow()
     }
@@ -2738,7 +3161,8 @@ class MainActivity : AppCompatActivity() {
         private val onLongClickApp: (AppEntry) -> Unit,
         private val onClickCalc: (String) -> Unit,
         private val onClickAskAi: (String) -> Unit,
-        private val onClickSearchWeb: (String) -> Unit
+        private val onClickSearchWeb: (String) -> Unit,
+        private val onClickModule: (WidgetKind) -> Unit
     ) : RecyclerView.Adapter<AppListAdapter.VH>() {
 
         private var rows: List<DrawerRow> = emptyList()
@@ -2773,14 +3197,17 @@ class MainActivity : AppCompatActivity() {
             is DrawerRow.Calc -> 2
             is DrawerRow.AskAi -> 3
             is DrawerRow.SearchWeb -> 4
+            is DrawerRow.Convert -> 5
+            is DrawerRow.Section -> 6
+            is DrawerRow.Module -> 7
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
             val tv = TextView(parent.context).apply {
-                maxLines = 1
+                maxLines = if (viewType == 5) 2 else 1
                 ellipsize = TextUtils.TruncateAt.END
                 gravity = Gravity.CENTER_VERTICAL
-                if (viewType != 0) attachTextPress()
+                if (viewType != 0 && viewType != 6) attachTextPress()
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2800,6 +3227,41 @@ class MainActivity : AppCompatActivity() {
                     tv.minHeight = 0
                     tv.setPadding(0, Ds.dp(ctx, 14), 0, Ds.dp(ctx, 2))
                     tv.setOnClickListener(null)
+                    tv.setOnLongClickListener(null)
+                }
+                is DrawerRow.Section -> {
+                    tv.setCompoundDrawablesRelative(null, null, null, null)
+                    tv.text = row.title
+                    Ds.applyKicker(tv, appearance, cachedMutedColor)
+                    tv.minHeight = 0
+                    tv.setPadding(0, Ds.dp(ctx, 14), 0, Ds.dp(ctx, 4))
+                    tv.setOnClickListener(null)
+                    tv.setOnLongClickListener(null)
+                }
+                is DrawerRow.Module -> {
+                    tv.setCompoundDrawablesRelative(null, null, null, null)
+                    Ds.applyAppRow(tv, appearance, cachedInkColor)
+                    tv.setPadding(0, 0, 0, 0)
+                    val span = android.text.SpannableStringBuilder().apply {
+                        append(row.label)
+                        append("   ")
+                        val start = length
+                        append(L10n.moduleTag.uppercase(L10n.locale()))
+                        setSpan(
+                            android.text.style.ForegroundColorSpan(cachedMutedColor),
+                            start,
+                            length,
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                        setSpan(
+                            android.text.style.RelativeSizeSpan(0.55f),
+                            start,
+                            length,
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                    }
+                    tv.text = span
+                    tv.setOnClickListener { onClickModule(row.kind) }
                     tv.setOnLongClickListener(null)
                 }
                 is DrawerRow.App -> {
@@ -2824,6 +3286,35 @@ class MainActivity : AppCompatActivity() {
                     tv.minHeight = Ds.dp(ctx, Ds.TOUCH_MIN_DP)
                     tv.setPadding(0, Ds.dp(ctx, 6), 0, Ds.dp(ctx, 10))
                     tv.setOnClickListener { onClickCalc(row.result) }
+                    tv.setOnLongClickListener(null)
+                }
+                is DrawerRow.Convert -> {
+                    tv.setCompoundDrawablesRelative(null, null, null, null)
+                    val headline = "= ${row.result.formatted}"
+                    val meta = "${row.result.meta} · ${L10n.calcTapCopy}"
+                    val span = android.text.SpannableStringBuilder().apply {
+                        append(headline)
+                        append("\n")
+                        val metaStart = length
+                        append(meta)
+                        setSpan(
+                            android.text.style.ForegroundColorSpan(cachedMutedColor),
+                            metaStart,
+                            length,
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                        setSpan(
+                            android.text.style.RelativeSizeSpan(0.55f),
+                            metaStart,
+                            length,
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                    }
+                    Ds.applyTitle(tv, appearance, cachedAccentColor, 21f)
+                    tv.text = span
+                    tv.minHeight = Ds.dp(ctx, 56)
+                    tv.setPadding(0, Ds.dp(ctx, 6), 0, Ds.dp(ctx, 12))
+                    tv.setOnClickListener { onClickCalc(row.result.copyValue) }
                     tv.setOnLongClickListener(null)
                 }
                 is DrawerRow.AskAi -> {

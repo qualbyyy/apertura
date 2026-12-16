@@ -72,6 +72,13 @@ object L10n {
         dev.qualbyy.drdlauncher.data.WidgetKind.APP_GRID -> t("папка приложений", "app folder", "carpeta apps", "app-ordner", "dossier apps", "应用文件夹")
         dev.qualbyy.drdlauncher.data.WidgetKind.GOOGLE_SEARCH -> t("поиск google", "google search", "búsqueda google", "google-suche", "recherche google", "Google 搜索")
         dev.qualbyy.drdlauncher.data.WidgetKind.WEATHER -> t("погода", "weather", "clima", "wetter", "météo", "天气")
+        dev.qualbyy.drdlauncher.data.WidgetKind.CALENDAR_GRID -> t("календарь-сетка", "calendar grid", "calendario", "kalender-raster", "calendrier grille", "月历网格")
+        dev.qualbyy.drdlauncher.data.WidgetKind.SCREEN_TIME -> t("экранное время", "screen time", "tiempo de pantalla", "bildschirmzeit", "temps d'écran", "屏幕时间")
+        dev.qualbyy.drdlauncher.data.WidgetKind.CHECKLIST -> t("чеклист", "checklist", "lista", "checkliste", "liste", "清单")
+        dev.qualbyy.drdlauncher.data.WidgetKind.MUSIC_HUB -> t("музыка", "music", "música", "musik", "musique", "音乐")
+        dev.qualbyy.drdlauncher.data.WidgetKind.GALLERY -> t("галерея", "gallery", "galería", "galerie", "galerie", "相册")
+        dev.qualbyy.drdlauncher.data.WidgetKind.CALENDAR -> t("календарь", "calendar", "calendario", "kalender", "calendrier", "日历")
+        dev.qualbyy.drdlauncher.data.WidgetKind.NOTES_HUB -> t("заметки", "notes", "notas", "notizen", "notes", "笔记")
         dev.qualbyy.drdlauncher.data.WidgetKind.HTML_CUSTOM -> t("кастомный", "custom", "personalizado", "benutzerdef.", "personnalisé", "自定义")
     }
 
@@ -102,11 +109,18 @@ object L10n {
             "• var(--drd-safe-top) / var(--drd-safe-bottom) — безопасные отступы\n\n" +
             "2. Нативный JS-мост window.DRD:\n" +
             "• DRD.getBattery() — заряд и статус\n" +
-            "• DRD.getMedia() — текущий трек и плеер\n" +
+            "• DRD.getMedia() / mediaPlayPause() / mediaNext() / mediaPrev()\n" +
+            "• DRD.getWeather() — кэш погоды (температура, прогноз)\n" +
+            "• DRD.getScreenTime() — экранное время за сегодня и топ приложений\n" +
+            "• DRD.getCalendarEvents(days) — ближайшие события календаря\n" +
+            "• DRD.getChecklist(id) / toggleChecklistItem(id, idx)\n" +
+            "• DRD.convert(query) — калькулятор, валюты и единицы\n" +
+            "• DRD.getNotificationsCount() — непрочитанные уведомления\n" +
             "• DRD.getApps() / DRD.findApp(q)\n" +
             "• DRD.launchApp(pkg) / DRD.launchAppByName(q)\n" +
             "• DRD.openUrl(url) — открыть внешнюю ссылку в браузере\n" +
             "• DRD.getStorage(k) / DRD.setStorage(k, v)\n" +
+            "• DRD.copyToClipboard(text) / DRD.showNotice(text)\n" +
             "• DRD.haptic() — тактильный отклик\n" +
             "• DRD.askAI(prompt, cbName) — запрос к AI\n\n" +
             "Совет: держи background: transparent на body, чтобы были видны обои.",
@@ -120,11 +134,18 @@ object L10n {
             "• var(--drd-safe-top) / var(--drd-safe-bottom) — safe insets\n\n" +
             "2. Native JS bridge window.DRD:\n" +
             "• DRD.getBattery() — battery level & charging\n" +
-            "• DRD.getMedia() — active media session\n" +
+            "• DRD.getMedia() / mediaPlayPause() / mediaNext() / mediaPrev()\n" +
+            "• DRD.getWeather() — cached weather snapshot\n" +
+            "• DRD.getScreenTime() — today's screen time & top apps\n" +
+            "• DRD.getCalendarEvents(days) — upcoming calendar events\n" +
+            "• DRD.getChecklist(id) / toggleChecklistItem(id, idx)\n" +
+            "• DRD.convert(query) — math, currency & unit converter\n" +
+            "• DRD.getNotificationsCount() — unread notification counts\n" +
             "• DRD.getApps() / DRD.findApp(q)\n" +
             "• DRD.launchApp(pkg) / DRD.launchAppByName(q)\n" +
             "• DRD.openUrl(url) — open external link in browser\n" +
             "• DRD.getStorage(k) / DRD.setStorage(k, v)\n" +
+            "• DRD.copyToClipboard(text) / DRD.showNotice(text)\n" +
             "• DRD.haptic() — tactile tick\n" +
             "• DRD.askAI(prompt, cbName) — query configured AI\n\n" +
             "Tip: keep body background transparent so your wallpaper shows through."
@@ -278,4 +299,45 @@ object L10n {
     val aiNoNetwork get() = t("нет соединения с сервером AI — проверь интернет или адрес API", "cannot reach AI server — check internet or API URL")
     val aiTimeout get() = t("истекло время ожидания ответа AI — попробуй снова", "AI response timed out — please retry")
     val aiEmptyResponse get() = t("модель вернула пустой ответ — попробуй переформулировать", "model returned an empty response — try rephrasing")
+
+    // v5.0 Widgets & Native Modules
+    val usageAccessTitle get() = t("доступ к статистике", "usage access")
+    val usageAccessHint get() = t("тапни — разрешить экранное время", "tap to allow screen time")
+    val screenTimeKicker get() = t("экран", "screen")
+    val screenTime7d get() = t("экранное время · 7 дней", "screen time · 7 days")
+    val screenTimeEmpty get() = t("данных за сегодня пока нет", "no usage data today yet")
+    val checklistKicker get() = t("задачи", "tasks")
+    val checklistPlaceholder get() = t("тапни — добавить задачу", "tap to add a task")
+    val checklistAddHint get() = t("новая задача...", "new task...")
+    val modulesSection get() = t("модули apertura", "apertura modules")
+    val moduleTag get() = t("экран", "screen")
+    val musicTabNow get() = t("сейчас", "now")
+    val musicTabTracks get() = t("треки", "tracks")
+    val musicTabAlbums get() = t("альбомы", "albums")
+    val musicSource get() = t("источник", "source")
+    val musicLocal get() = t("локальные", "local")
+    val musicGrantAudio get() = t("разрешить доступ к аудио", "allow audio access")
+    val musicNoTracks get() = t("локальных аудиофайлов не найдено", "no local audio files found")
+    val galleryTabAll get() = t("все", "all")
+    val galleryTabCamera get() = t("камера", "camera")
+    val galleryTabScreenshots get() = t("скриншоты", "screenshots")
+    val galleryAlbums get() = t("альбомы", "albums")
+    val galleryGrantPhotos get() = t("разрешить доступ к фото", "allow photo access")
+    val galleryNoPhotos get() = t("фотографий не найдено", "no photos found")
+    val gallerySetWallpaper get() = t("на обои", "wallpaper")
+    val galleryToWidget get() = t("в виджет", "to widget")
+    val galleryShare get() = t("поделиться", "share")
+    val galleryWallpaperApplied get() = t("обои обновлены", "wallpaper updated")
+    val galleryWidgetCreated get() = t("фото-виджет добавлен", "photo widget added")
+    val calAddEvent get() = t("+ событие", "+ event")
+    val calSync get() = t("синхр.", "sync")
+    val calSources get() = t("источники", "sources")
+    val calToday get() = t("сегодня", "today")
+    val calNoEvents get() = t("нет событий", "no events")
+    val calAllDay get() = t("весь день", "all day")
+    val notesNewHint get() = t("записать мысль или набросок...", "capture a thought or draft...")
+    val notesAdd get() = t("+ заметка", "+ note")
+    val notesEmpty get() = t("заметок пока нет", "no notes yet")
+    val notesAskAi get() = t("→ спросить AI", "→ ask AI")
+    val notesPinHome get() = t("на главный", "pin to home")
 }

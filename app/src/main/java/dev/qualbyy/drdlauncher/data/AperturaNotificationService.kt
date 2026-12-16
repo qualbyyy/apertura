@@ -29,6 +29,9 @@ class AperturaNotificationService : NotificationListenerService() {
 
     private var mediaSessionManager: MediaSessionManager? = null
     private var activeController: MediaController? = null
+    private var allControllers: List<MediaController> = emptyList()
+    @Volatile
+    private var preferredPackage: String = ""
     private val mainHandler = Handler(Looper.getMainLooper())
     private val artExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val artGenSeq = AtomicLong(0L)
@@ -117,7 +120,12 @@ class AperturaNotificationService : NotificationListenerService() {
     }
 
     private fun bindBestController(controllers: List<MediaController>) {
-        val best = controllers.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+        allControllers = controllers
+        val preferred = preferredPackage.takeIf { it.isNotBlank() }?.let { pkg ->
+            controllers.firstOrNull { it.packageName == pkg }
+        }
+        val best = preferred
+            ?: controllers.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
             ?: controllers.firstOrNull()
         if (activeController?.sessionToken != best?.sessionToken) {
             runCatching { activeController?.unregisterCallback(controllerCallback) }
@@ -127,12 +135,21 @@ class AperturaNotificationService : NotificationListenerService() {
         publishMedia(best)
     }
 
+    private fun buildSessionSummaries(): List<MediaSessionSummary> =
+        allControllers.mapNotNull { ctrl ->
+            val pkg = ctrl.packageName ?: return@mapNotNull null
+            val t = ctrl.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty().trim()
+            val playing = ctrl.playbackState?.state == PlaybackState.STATE_PLAYING
+            MediaSessionSummary(pkg, t, playing)
+        }.distinctBy { it.packageName }
+
     private fun publishMedia(controller: MediaController?) {
+        val summaries = buildSessionSummaries()
         if (controller == null) {
             artGenSeq.incrementAndGet()
             lastArtCacheKey = ""
             lastScaledArt = null
-            mediaState = MediaState()
+            mediaState = MediaState(sessions = summaries)
             notifyListeners()
             return
         }
@@ -143,9 +160,30 @@ class AperturaNotificationService : NotificationListenerService() {
         val artist = (meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
             ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
             ?: "").trim()
-        val playing = controller.playbackState?.state == PlaybackState.STATE_PLAYING
+        val album = (meta?.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: "").trim()
+        val pb = controller.playbackState
+        val playing = pb?.state == PlaybackState.STATE_PLAYING
+        val durationMs = (meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L).coerceAtLeast(0L)
+        val posMs = (pb?.position ?: 0L).coerceAtLeast(0L)
+        val posTime = pb?.lastPositionUpdateTime ?: 0L
+        val speed = (pb?.playbackSpeed ?: 1f).takeIf { it > 0f } ?: 1f
         val pkg = controller.packageName ?: ""
         val hasSession = title.isNotBlank() || artist.isNotBlank() || playing
+
+        fun makeState(art: Bitmap?) = MediaState(
+            title = title,
+            artist = artist,
+            album = album,
+            isPlaying = playing,
+            packageName = pkg,
+            hasSession = hasSession,
+            albumArt = art,
+            durationMs = durationMs,
+            positionMs = posMs,
+            positionUpdateTimeMs = posTime,
+            playbackSpeed = speed,
+            sessions = summaries
+        )
 
         val rawArt = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
             ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
@@ -155,40 +193,19 @@ class AperturaNotificationService : NotificationListenerService() {
             artGenSeq.incrementAndGet()
             lastArtCacheKey = ""
             lastScaledArt = null
-            mediaState = MediaState(
-                title = title,
-                artist = artist,
-                isPlaying = playing,
-                packageName = pkg,
-                hasSession = hasSession,
-                albumArt = null
-            )
+            mediaState = makeState(null)
             notifyListeners()
             return
         }
 
         if (artKey == lastArtCacheKey && lastScaledArt != null) {
-            mediaState = MediaState(
-                title = title,
-                artist = artist,
-                isPlaying = playing,
-                packageName = pkg,
-                hasSession = hasSession,
-                albumArt = lastScaledArt
-            )
+            mediaState = makeState(lastScaledArt)
             notifyListeners()
             return
         }
 
         // Publish metadata immediately with previous/null art, process letterbox crop off main thread
-        mediaState = MediaState(
-            title = title,
-            artist = artist,
-            isPlaying = playing,
-            packageName = pkg,
-            hasSession = hasSession,
-            albumArt = if (lastArtCacheKey.startsWith("$pkg|$title|$artist|")) lastScaledArt else null
-        )
+        mediaState = makeState(if (lastArtCacheKey.startsWith("$pkg|$title|$artist|")) lastScaledArt else null)
         notifyListeners()
 
         val seq = artGenSeq.incrementAndGet()
@@ -285,6 +302,20 @@ class AperturaNotificationService : NotificationListenerService() {
                 ctrl.transportControls.skipToPrevious()
                 true
             }.getOrDefault(false)
+        }
+
+        fun seekTo(posMs: Long): Boolean {
+            val ctrl = instance?.activeController ?: return false
+            return runCatching {
+                ctrl.transportControls.seekTo(posMs.coerceAtLeast(0L))
+                true
+            }.getOrDefault(false)
+        }
+
+        fun selectSession(packageName: String) {
+            val inst = instance ?: return
+            inst.preferredPackage = packageName
+            inst.refreshSessions()
         }
 
         fun openActiveMediaApp(context: Context): Boolean {
