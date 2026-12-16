@@ -141,7 +141,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:overScrollMode="never"
-                android:paddingEnd="28dp" />
+                android:paddingEnd="56dp" />
 
             <dev.qualbyy.drdlauncher.ui.AlphabetScrubberView
                 android:id="@+id/alphabetScrubber"
@@ -167,6 +167,7 @@
         android:id="@+id/sheetContainer"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:elevation="20dp"
         android:visibility="gone" />
 
     <!-- Host for First-Run 4-Step Onboarding -->
@@ -174,6 +175,7 @@
         android:id="@+id/onboardingContainer"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:elevation="24dp"
         android:visibility="gone" />
 
 </FrameLayout>

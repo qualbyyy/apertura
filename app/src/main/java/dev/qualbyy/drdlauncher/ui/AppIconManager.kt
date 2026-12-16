@@ -34,6 +34,8 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -53,14 +55,21 @@ class AppIconManager(
 ) {
     private val appContext = context.applicationContext
     private val memCache = LruCache<String, Drawable>(180)
-    private val indexCache = HashMap<OnlineIconPack, Map<String, String>>()
+    private val indexCache = ConcurrentHashMap<OnlineIconPack, Map<String, String>>()
+    private val downloadPermits = Semaphore(4)
+    private val inFlightLocks = ConcurrentHashMap<String, Any>()
+    @Volatile
+    private var cachedOverrides: Map<String, dev.qualbyy.drdlauncher.data.AppIconOverride>? = null
     private val iconCacheDir = File(appContext.filesDir, "icon_cache").apply { mkdirs() }
 
     fun invalidateCache() {
         memCache.evictAll()
+        cachedOverrides = null
     }
 
     fun getIndexedCount(pack: OnlineIconPack): Int = loadOnlineIndex(pack).size
+
+    fun getCachedIndexedCount(pack: OnlineIconPack): Int? = indexCache[pack]?.size
 
     fun attachIcon(
         tv: TextView,
@@ -118,8 +127,8 @@ class AppIconManager(
         tintColor: Int,
         sizePx: Int
     ): Drawable? {
-        val override = store.getAppIconOverrides()[app.key]
-            ?: store.getAppIconOverrides()[app.packageName]
+        val overrides = cachedOverrides ?: store.getAppIconOverrides().also { cachedOverrides = it }
+        val override = overrides[app.key] ?: overrides[app.packageName]
 
         if (override?.mode == AppIconOverrideMode.CUSTOM && override.customPath.isNotBlank()) {
             val f = File(override.customPath)
@@ -395,27 +404,35 @@ class AppIconManager(
         val iconName = index[packageName] ?: return null
         val packDir = File(iconCacheDir, pack.name.lowercase()).apply { mkdirs() }
         val svgFile = File(packDir, "$iconName.svg")
-        val svgText = if (svgFile.exists() && svgFile.length() > 20L) {
-            runCatching { svgFile.readText() }.getOrNull()
-        } else {
-            val urls = when (pack) {
-                OnlineIconPack.ARCTICONS -> listOf(
-                    "https://cdn.jsdelivr.net/gh/Arcticons-Team/Arcticons@main/icons/white/$iconName.svg"
-                )
-                OnlineIconPack.LAWNICONS -> listOf(
-                    "https://cdn.jsdelivr.net/gh/LawnchairLauncher/lawnicons@develop/svgs/$iconName.svg",
-                    "https://cdn.jsdelivr.net/gh/LawnchairLauncher/lawnicons@main/svgs/$iconName.svg"
-                )
+        val lock = inFlightLocks.computeIfAbsent("${pack.name}:$iconName") { Any() }
+        val svgText = synchronized(lock) {
+            if (svgFile.exists() && svgFile.length() > 20L) {
+                runCatching { svgFile.readText() }.getOrNull()
+            } else {
+                val urls = when (pack) {
+                    OnlineIconPack.ARCTICONS -> listOf(
+                        "https://cdn.jsdelivr.net/gh/Arcticons-Team/Arcticons@main/icons/white/$iconName.svg"
+                    )
+                    OnlineIconPack.LAWNICONS -> listOf(
+                        "https://cdn.jsdelivr.net/gh/LawnchairLauncher/lawnicons@develop/svgs/$iconName.svg",
+                        "https://cdn.jsdelivr.net/gh/LawnchairLauncher/lawnicons@main/svgs/$iconName.svg"
+                    )
+                }
+                var downloaded: String? = null
+                val acquired = runCatching { downloadPermits.acquire(); true }.getOrDefault(false)
+                try {
+                    for (u in urls) {
+                        downloaded = runCatching { httpGet(u, timeoutMs = 8_000) }.getOrNull()
+                        if (!downloaded.isNullOrBlank() && "<svg" in downloaded) break
+                    }
+                } finally {
+                    if (acquired) downloadPermits.release()
+                }
+                if (!downloaded.isNullOrBlank() && "<svg" in downloaded) {
+                    runCatching { svgFile.writeText(downloaded) }
+                    downloaded
+                } else null
             }
-            var downloaded: String? = null
-            for (u in urls) {
-                downloaded = runCatching { httpGet(u, timeoutMs = 8_000) }.getOrNull()
-                if (!downloaded.isNullOrBlank() && "<svg" in downloaded) break
-            }
-            if (!downloaded.isNullOrBlank() && "<svg" in downloaded) {
-                runCatching { svgFile.writeText(downloaded) }
-                downloaded
-            } else null
         } ?: return null
 
         val isStrokePack = pack == OnlineIconPack.ARCTICONS

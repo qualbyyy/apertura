@@ -17,14 +17,24 @@ object WallpaperThemeEngine {
 
     @Volatile
     private var cachedSample: CachedSample? = null
+    @Volatile
+    private var cachedSystemBackdrop: Pair<Boolean, Int?>? = null
 
     fun invalidateCache() {
         cachedSample = null
+        cachedSystemBackdrop = null
     }
 
     /** WCAG relative-luminance approximation in [0f..1f]. */
     fun computeLuminance(r: Int, g: Int, b: Int): Float =
         ((0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f).coerceIn(0f, 1f)
+
+    /** Computes sheet/overlay background color for the given light/dark theme and opacity [0.30..0.98]. */
+    fun sheetBgColor(isLightBackdrop: Boolean, opacity: Float): Int {
+        val alpha = (opacity.coerceIn(0.30f, 0.98f) * 255f).toInt().coerceIn(76, 250)
+        val rgb = if (isLightBackdrop) 0x00F5F4F0 else 0x0008080B
+        return (alpha shl 24) or rgb
+    }
 
     fun resolvePalette(
         context: Context,
@@ -58,7 +68,7 @@ object WallpaperThemeEngine {
                 surfaceBg = 0x33FFFFFF,
                 surfaceBorder = 0x33000000,
                 paperBg = 0xD9F5F5F2.toInt(),
-                sheetBg = 0xF0F5F4F0.toInt(),
+                sheetBg = sheetBgColor(true, appearance.overlayOpacity),
                 sheetSurface = 0x10000000,
                 sheetInk = 0xFF121215.toInt(),
                 sheetInkSecondary = 0xA8121215.toInt(),
@@ -78,7 +88,7 @@ object WallpaperThemeEngine {
                 surfaceBg = 0x24FFFFFF,
                 surfaceBorder = 0x2EFFFFFF,
                 paperBg = 0xD9141418.toInt(),
-                sheetBg = 0xEB08080B.toInt(),
+                sheetBg = sheetBgColor(false, appearance.overlayOpacity),
                 sheetSurface = 0x12FFFFFF,
                 sheetInk = 0xFFF6F6F3.toInt(),
                 sheetInkSecondary = 0xB8F6F6F3.toInt(),
@@ -95,7 +105,8 @@ object WallpaperThemeEngine {
         if (customFile != null && customFile.exists()) {
             return sampleImageFile(customFile)
         }
-        return runCatching {
+        cachedSystemBackdrop?.let { return it }
+        val resolved = runCatching {
             val colors = WallpaperManager.getInstance(context)
                 .getWallpaperColors(WallpaperManager.FLAG_SYSTEM)
                 ?: return false to null
@@ -109,6 +120,8 @@ object WallpaperThemeEngine {
             val accent = colors.secondaryColor?.toArgb()?.let(::toneDownAccent)
             (supportsDarkText || lum > 0.62f) to accent
         }.getOrDefault(false to null)
+        cachedSystemBackdrop = resolved
+        return resolved
     }
 
     private fun sampleImageFile(file: File): Pair<Boolean, Int?> {

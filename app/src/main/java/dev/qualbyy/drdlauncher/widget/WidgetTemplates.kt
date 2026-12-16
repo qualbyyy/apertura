@@ -12,14 +12,14 @@ object WidgetTemplates {
   body {
     height: 100vh; width: 100vw; overflow: hidden;
     display: flex; flex-direction: column; justify-content: space-between;
-    padding: calc(var(--drd-safe-top, 44px) + 18px) 28px calc(var(--drd-safe-bottom, 24px) + 28px);
+    padding: calc(var(--drd-safe-top, 0px) + clamp(8px, 4vh, 22px)) clamp(10px, 6vw, 28px) calc(var(--drd-safe-bottom, 0px) + clamp(8px, 4vh, 28px));
   }
-  .top { display: flex; justify-content: space-between; font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--drd-ink-3); }
-  .clock { font-family: var(--drd-font-display); font-size: 19vw; font-weight: 300; letter-spacing: -0.04em; line-height: 0.94; color: var(--drd-ink); }
-  .date { margin-top: 14px; font-size: 15px; color: var(--drd-ink-2); }
-  .track { height: 1px; background: var(--drd-border); margin-top: 26px; overflow: hidden; }
+  .top { display: flex; justify-content: space-between; font-size: clamp(9px, 3vmin, 11px); letter-spacing: 0.14em; text-transform: uppercase; color: var(--drd-ink-3); }
+  .clock { font-family: var(--drd-font-display); font-size: clamp(22px, 18vmin, 88px); font-weight: 300; letter-spacing: -0.04em; line-height: 0.94; color: var(--drd-ink); }
+  .date { margin-top: clamp(4px, 2vh, 14px); font-size: clamp(11px, 3.5vmin, 15px); color: var(--drd-ink-2); }
+  .track { height: 1px; background: var(--drd-border); margin-top: clamp(6px, 3vh, 26px); overflow: hidden; }
   .fill { height: 100%; background: var(--drd-accent); width: 0%; transition: width .5s linear; }
-  .foot { font-size: 11px; color: var(--drd-ink-3); letter-spacing: 0.08em; text-transform: uppercase; }
+  @media (max-height: 150px) { .top, .track { display: none; } }
 </style>
 </head>
 <body>
@@ -39,7 +39,7 @@ object WidgetTemplates {
     document.getElementById('time').textContent =
       String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
     document.getElementById('date').textContent =
-      d.toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' }).toLowerCase();
+      d.toLocaleDateString(navigator.language || 'ru-RU', { weekday: 'long', day: 'numeric', month: 'long' }).toLowerCase();
     document.getElementById('sec').style.width = ((d.getSeconds() / 59) * 100) + '%';
     if (window.DRD) {
       try {
@@ -66,11 +66,12 @@ object WidgetTemplates {
   body {
     height: 100vh; width: 100vw; overflow: hidden;
     display: flex; flex-direction: column; align-items: center; justify-content: space-between;
-    padding: calc(var(--drd-safe-top, 44px) + 20px) 24px calc(var(--drd-safe-bottom, 24px) + 28px);
+    padding: calc(var(--drd-safe-top, 0px) + clamp(6px, 3vh, 20px)) clamp(8px, 5vw, 24px) calc(var(--drd-safe-bottom, 0px) + clamp(6px, 3vh, 28px));
   }
   .label { font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--drd-ink-3); }
-  svg { width: min(74vw, 310px); height: min(74vw, 310px); }
-  .date { font-family: var(--drd-font-display); font-size: 16px; color: var(--drd-ink-2); letter-spacing: -0.02em; }
+  svg { width: min(74vmin, 310px); height: min(74vmin, 310px); }
+  .date { font-family: var(--drd-font-display); font-size: clamp(11px, 3.5vmin, 16px); color: var(--drd-ink-2); letter-spacing: -0.02em; }
+  @media (max-height: 150px) { .date { display: none; } svg { width: 88vmin; height: 88vmin; } }
 </style>
 </head>
 <body>
@@ -105,7 +106,7 @@ object WidgetTemplates {
     document.getElementById('hr').setAttribute('transform', 'rotate(' + (h * 30) + ' 100 100)');
     document.getElementById('mn').setAttribute('transform', 'rotate(' + (m * 6) + ' 100 100)');
     document.getElementById('sc').setAttribute('transform', 'rotate(' + (s * 6) + ' 100 100)');
-    document.getElementById('date').textContent = d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' }).toLowerCase();
+    document.getElementById('date').textContent = d.toLocaleDateString(navigator.language || 'ru-RU', { day: 'numeric', month: 'long' }).toLowerCase();
   }
   update();
   setInterval(update, 1000);
@@ -124,15 +125,16 @@ object WidgetTemplates {
   body {
     height: 100vh; width: 100vw; overflow: hidden;
     display: flex; flex-direction: column; justify-content: space-between;
-    padding: calc(var(--drd-safe-top, 44px) + 20px) 28px calc(var(--drd-safe-bottom, 24px) + 32px);
+    padding: calc(var(--drd-safe-top, 0px) + clamp(8px, 3vh, 20px)) clamp(10px, 6vw, 28px) calc(var(--drd-safe-bottom, 0px) + clamp(8px, 3vh, 32px));
   }
-  .head { display: flex; justify-content: space-between; font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--drd-ink-3); }
-  .pct { font-family: var(--drd-font-display); font-size: 52px; font-weight: 300; letter-spacing: -0.04em; color: var(--drd-ink); }
-  .grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 14px; margin-top: 24px; }
+  .head { display: flex; justify-content: space-between; font-size: clamp(9px, 3vmin, 11px); letter-spacing: 0.14em; text-transform: uppercase; color: var(--drd-ink-3); }
+  .pct { font-family: var(--drd-font-display); font-size: clamp(22px, 14vmin, 52px); font-weight: 300; letter-spacing: -0.04em; color: var(--drd-ink); }
+  .grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: clamp(4px, 2.5vmin, 14px); margin-top: clamp(6px, 3vh, 24px); }
   .dot { aspect-ratio: 1; border-radius: 50%; background: var(--drd-border); transition: background .3s; }
   .dot.done { background: var(--drd-ink-2); }
   .dot.now { background: var(--drd-accent); transform: scale(1.25); }
-  .sub { font-size: 13px; color: var(--drd-ink-2); }
+  .sub { font-size: clamp(10px, 3vmin, 13px); color: var(--drd-ink-2); }
+  @media (max-height: 160px) { .head, .sub { display: none; } }
 </style>
 </head>
 <body>
@@ -175,15 +177,16 @@ object WidgetTemplates {
   body {
     height: 100vh; width: 100vw; overflow: hidden;
     display: flex; flex-direction: column; justify-content: space-between;
-    padding: calc(var(--drd-safe-top, 44px) + 20px) 28px calc(var(--drd-safe-bottom, 24px) + 32px);
+    padding: calc(var(--drd-safe-top, 0px) + clamp(8px, 3vh, 20px)) clamp(10px, 6vw, 28px) calc(var(--drd-safe-bottom, 0px) + clamp(8px, 3vh, 32px));
   }
-  .meta { font-family: var(--drd-font-mono); font-size: 11px; letter-spacing: 0.1em; color: var(--drd-ink-3); text-transform: uppercase; }
+  .meta { font-family: var(--drd-font-mono); font-size: clamp(9px, 3vmin, 11px); letter-spacing: 0.1em; color: var(--drd-ink-3); text-transform: uppercase; }
   .quote {
-    font-family: var(--drd-font-display); font-size: 30px; line-height: 1.25;
+    font-family: var(--drd-font-display); font-size: clamp(14px, 7vmin, 30px); line-height: 1.25;
     letter-spacing: -0.02em; color: var(--drd-ink); font-weight: 300;
     outline: none; user-select: text; -webkit-user-select: text;
   }
-  .edit { margin-top: 18px; font-size: 12px; color: var(--drd-ink-3); }
+  .edit { margin-top: clamp(6px, 2vh, 18px); font-size: clamp(10px, 2.8vmin, 12px); color: var(--drd-ink-3); }
+  @media (max-height: 150px) { .edit { display: none; } }
 </style>
 </head>
 <body>
@@ -197,7 +200,7 @@ object WidgetTemplates {
   const noteEl = document.getElementById('note');
   const hintEl = document.getElementById('hint');
   function load() {
-    document.getElementById('stamp').textContent = new Date().toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' });
+    document.getElementById('stamp').textContent = new Date().toLocaleDateString(navigator.language || 'ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' });
     if (window.DRD) {
       const saved = DRD.getStorage('thought');
       if (saved) noteEl.textContent = saved;
@@ -231,11 +234,11 @@ object WidgetTemplates {
   body {
     height: 100vh; width: 100vw; overflow: hidden;
     display: flex; flex-direction: column; justify-content: space-between;
-    padding: calc(var(--drd-safe-top, 44px) + 20px) 28px calc(var(--drd-safe-bottom, 24px) + 32px);
+    padding: calc(var(--drd-safe-top, 0px) + clamp(8px, 3vh, 20px)) clamp(10px, 6vw, 28px) calc(var(--drd-safe-bottom, 0px) + clamp(8px, 3vh, 32px));
   }
-  .top { font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--drd-ink-3); }
-  .text { font-family: var(--drd-font-display); font-size: 24px; line-height: 1.35; letter-spacing: -0.02em; color: var(--drd-ink); font-weight: 300; }
-  .btn { font-size: 13px; color: var(--drd-ink-2); border-bottom: 1px solid var(--drd-border); padding-bottom: 6px; align-self: flex-start; }
+  .top { font-size: clamp(9px, 3vmin, 11px); letter-spacing: 0.14em; text-transform: uppercase; color: var(--drd-ink-3); }
+  .text { font-family: var(--drd-font-display); font-size: clamp(13px, 5.5vmin, 24px); line-height: 1.35; letter-spacing: -0.02em; color: var(--drd-ink); font-weight: 300; }
+  .btn { font-size: clamp(10px, 3vmin, 13px); color: var(--drd-ink-2); border-bottom: 1px solid var(--drd-border); padding-bottom: 4px; align-self: flex-start; }
 </style>
 </head>
 <body>

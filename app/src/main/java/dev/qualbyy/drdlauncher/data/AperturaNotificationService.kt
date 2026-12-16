@@ -16,6 +16,9 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Optional NotificationListenerService providing:
@@ -27,10 +30,22 @@ class AperturaNotificationService : NotificationListenerService() {
     private var mediaSessionManager: MediaSessionManager? = null
     private var activeController: MediaController? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val artExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val artGenSeq = AtomicLong(0L)
+    @Volatile
+    private var lastArtCacheKey: String = ""
+    @Volatile
+    private var lastScaledArt: Bitmap? = null
 
     private val controllerCallback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: MediaMetadata?) = publishMedia(activeController)
-        override fun onPlaybackStateChanged(state: PlaybackState?) = publishMedia(activeController)
+        override fun onPlaybackStateChanged(state: PlaybackState?) {
+            if (state?.state != PlaybackState.STATE_PLAYING) {
+                refreshSessions()
+            } else {
+                publishMedia(activeController)
+            }
+        }
         override fun onSessionDestroyed() = refreshSessions()
     }
 
@@ -62,6 +77,7 @@ class AperturaNotificationService : NotificationListenerService() {
 
     override fun onDestroy() {
         cleanupMedia()
+        runCatching { artExecutor.shutdownNow() }
         if (instance === this) instance = null
         super.onDestroy()
     }
@@ -113,44 +129,92 @@ class AperturaNotificationService : NotificationListenerService() {
 
     private fun publishMedia(controller: MediaController?) {
         if (controller == null) {
+            artGenSeq.incrementAndGet()
+            lastArtCacheKey = ""
+            lastScaledArt = null
             mediaState = MediaState()
             notifyListeners()
             return
         }
         val meta = controller.metadata
-        val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+        val title = (meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
             ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
-            ?: ""
-        val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+            ?: "").trim()
+        val artist = (meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
             ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
-            ?: ""
+            ?: "").trim()
         val playing = controller.playbackState?.state == PlaybackState.STATE_PLAYING
+        val pkg = controller.packageName ?: ""
+        val hasSession = title.isNotBlank() || artist.isNotBlank() || playing
+
         val rawArt = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
             ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
-        val scaledArt = rawArt?.let { orig ->
-            val bmp = cropLetterbox(orig)
-            val maxSide = maxOf(bmp.width, bmp.height)
-            if (maxSide > 512) {
-                val scale = 512f / maxSide.toFloat()
-                runCatching {
-                    Bitmap.createScaledBitmap(
-                        bmp,
-                        (bmp.width * scale).toInt().coerceAtLeast(1),
-                        (bmp.height * scale).toInt().coerceAtLeast(1),
-                        true
-                    )
-                }.getOrDefault(bmp)
-            } else bmp
+        val artKey = if (rawArt != null) "$pkg|$title|$artist|${rawArt.generationId}|${rawArt.width}x${rawArt.height}" else ""
+
+        if (rawArt == null) {
+            artGenSeq.incrementAndGet()
+            lastArtCacheKey = ""
+            lastScaledArt = null
+            mediaState = MediaState(
+                title = title,
+                artist = artist,
+                isPlaying = playing,
+                packageName = pkg,
+                hasSession = hasSession,
+                albumArt = null
+            )
+            notifyListeners()
+            return
         }
+
+        if (artKey == lastArtCacheKey && lastScaledArt != null) {
+            mediaState = MediaState(
+                title = title,
+                artist = artist,
+                isPlaying = playing,
+                packageName = pkg,
+                hasSession = hasSession,
+                albumArt = lastScaledArt
+            )
+            notifyListeners()
+            return
+        }
+
+        // Publish metadata immediately with previous/null art, process letterbox crop off main thread
         mediaState = MediaState(
-            title = title.trim(),
-            artist = artist.trim(),
+            title = title,
+            artist = artist,
             isPlaying = playing,
-            packageName = controller.packageName ?: "",
-            hasSession = title.isNotBlank() || artist.isNotBlank(),
-            albumArt = scaledArt
+            packageName = pkg,
+            hasSession = hasSession,
+            albumArt = if (lastArtCacheKey.startsWith("$pkg|$title|$artist|")) lastScaledArt else null
         )
         notifyListeners()
+
+        val seq = artGenSeq.incrementAndGet()
+        runCatching {
+            artExecutor.execute {
+                if (artGenSeq.get() != seq) return@execute
+                val scaledArt = runCatching {
+                    val bmp = cropLetterbox(rawArt)
+                    val maxSide = maxOf(bmp.width, bmp.height)
+                    if (maxSide > 512) {
+                        val scale = 512f / maxSide.toFloat()
+                        Bitmap.createScaledBitmap(
+                            bmp,
+                            (bmp.width * scale).toInt().coerceAtLeast(1),
+                            (bmp.height * scale).toInt().coerceAtLeast(1),
+                            true
+                        )
+                    } else bmp
+                }.getOrDefault(rawArt)
+                if (artGenSeq.get() != seq) return@execute
+                lastArtCacheKey = artKey
+                lastScaledArt = scaledArt
+                mediaState = mediaState.copy(albumArt = scaledArt)
+                notifyListeners()
+            }
+        }
     }
 
     private fun cleanupMedia() {

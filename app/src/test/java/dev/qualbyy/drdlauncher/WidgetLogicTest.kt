@@ -480,4 +480,34 @@ class WidgetLogicTest {
         assertEquals(AppIconMode.MONOCHROME, AppIconMode.parseLegacy("MONOCHROME_NATIVE"))
         assertEquals(AppIconMode.MONOCHROME, AppIconMode.parseLegacy("MONOCHROME_FORCED"))
     }
+
+    @Test
+    fun v4RegressionGuardsForCalculatorAiAndWeatherL10n() {
+        // Near-zero values must format as "0", never "" or "-"
+        assertEquals("0", SmartSearch.evaluateCalculator("1/10000000"))
+        assertEquals("0", SmartSearch.evaluateCalculator("-1/10000000"))
+        assertEquals("0", SmartSearch.evaluateCalculator("0.0000001 - 0.0000001"))
+
+        // Deeply nested parentheses and oversized expressions are safely rejected
+        val deep = "(".repeat(20) + "1+1" + ")".repeat(20)
+        assertNull(SmartSearch.evaluateCalculator(deep))
+        assertNull(SmartSearch.evaluateCalculator("1+".repeat(70) + "1"))
+
+        // AiClient.extractChatContent handles null and multipart array content without returning "null"
+        val nullContent = JSONObject("""{"choices":[{"message":{"content":null}}]}""")
+        assertEquals("", AiClient.extractChatContent(nullContent))
+
+        val arrayContent = JSONObject("""{"choices":[{"message":{"content":[{"type":"text","text":"Привет "},{"type":"text","text":"мир"}]}}]}""")
+        assertEquals("Привет мир", AiClient.extractChatContent(arrayContent))
+
+        val stringContent = JSONObject("""{"choices":[{"message":{"content":"  ok  "}}]}""")
+        assertEquals("ok", AiClient.extractChatContent(stringContent))
+
+        // Weather WMO description follows active L10n language
+        L10n.apply(AppLanguage.EN)
+        assertEquals("rain", WeatherRepository.describeWmo(61))
+        assertEquals("clear", WeatherRepository.describeWmo(0))
+        L10n.apply(AppLanguage.RU)
+        assertEquals("дождь", WeatherRepository.describeWmo(61))
+    }
 }

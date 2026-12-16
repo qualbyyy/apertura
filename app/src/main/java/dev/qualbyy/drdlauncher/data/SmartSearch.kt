@@ -66,7 +66,7 @@ object SmartSearch {
             .replace('÷', '/')
             .replace(',', '.')
             .replace(" ", "")
-        if (cleaned.length < 3) return null
+        if (cleaned.length < 3 || cleaned.length > 128) return null
         if (!cleaned.any { it in "+-*/%" }) return null
         if (!cleaned.all { it.isDigit() || it in "+-*/%.()" }) return null
         // Avoid triggering on leading-only minus like "-12"
@@ -77,15 +77,18 @@ object SmartSearch {
         val value = runCatching { parser.parse() }.getOrNull() ?: return null
         if (value.isNaN() || value.isInfinite()) return null
 
+        if (abs(value) < 1e-9) return "0"
         return if (abs(value - floor(value)) < 1e-9 && abs(value) < 1e15) {
             value.toLong().toString()
         } else {
-            String.format(Locale.US, "%.6f", value).trimEnd('0').trimEnd('.')
+            val formatted = String.format(Locale.US, "%.6f", value).trimEnd('0').trimEnd('.')
+            if (formatted.isEmpty() || formatted == "-" || formatted == "-0") "0" else formatted
         }
     }
 
     private class ExprParser(private val s: String) {
         private var pos = 0
+        private var depth = 0
 
         fun parse(): Double {
             val result = parseAddSub()
@@ -142,10 +145,12 @@ object SmartSearch {
 
         private fun parsePrimary(): Double {
             if (pos < s.length && s[pos] == '(') {
+                require(++depth <= 16) { "Expression too deep" }
                 pos++
                 val v = parseAddSub()
                 require(pos < s.length && s[pos] == ')') { "Missing )" }
                 pos++
+                depth--
                 return v
             }
             val start = pos

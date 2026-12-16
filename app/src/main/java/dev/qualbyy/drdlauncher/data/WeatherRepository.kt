@@ -7,7 +7,9 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
 import android.net.Uri
+import android.os.Build
 import androidx.core.content.ContextCompat
+import dev.qualbyy.drdlauncher.ui.L10n
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -125,11 +127,14 @@ class WeatherRepository(context: Context) {
     fun getLastKnownCoordinates(): Pair<Double, Double>? {
         if (!hasLocationPermission()) return null
         val lm = appContext.getSystemService(LocationManager::class.java) ?: return null
-        val providers = listOf(
-            LocationManager.NETWORK_PROVIDER,
-            LocationManager.GPS_PROVIDER,
-            LocationManager.PASSIVE_PROVIDER
-        )
+        val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(LocationManager.FUSED_PROVIDER)
+            }
+            add(LocationManager.NETWORK_PROVIDER)
+            add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.PASSIVE_PROVIDER)
+        }
         var best: Location? = null
         for (p in providers) {
             val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
@@ -142,7 +147,8 @@ class WeatherRepository(context: Context) {
         runCatching {
             val q = query.trim()
             if (q.length < 2) return@runCatching emptyList()
-            val url = "https://geocoding-api.open-meteo.com/v1/search?name=${Uri.encode(q)}&count=6&language=ru&format=json"
+            val lang = L10n.currentCode()
+            val url = "https://geocoding-api.open-meteo.com/v1/search?name=${Uri.encode(q)}&count=6&language=$lang&format=json"
             val body = httpGet(url)
             parseGeocodingJson(body)
         }
@@ -244,16 +250,16 @@ class WeatherRepository(context: Context) {
         }
 
         fun describeWmo(code: Int): String = when (code) {
-            0 -> "ясно"
-            1 -> "малооблачно"
-            2 -> "переменная облачность"
-            3 -> "пасмурно"
-            45, 48 -> "туман"
-            51, 53, 55, 56, 57 -> "морось"
-            61, 63, 65, 66, 67, 80, 81, 82 -> "дождь"
-            71, 73, 75, 77, 85, 86 -> "снег"
-            95, 96, 99 -> "гроза"
-            else -> "облачно"
+            0 -> L10n.t("ясно", "clear", "despejado", "klar", "dégagé", "晴")
+            1 -> L10n.t("малооблачно", "mostly clear", "poco nuboso", "heiter", "peu nuageux", "少云")
+            2 -> L10n.t("переменная облачность", "partly cloudy", "parcialmente nublado", "teilweise bewölkt", "partiellement nuageux", "多云")
+            3 -> L10n.t("пасмурно", "overcast", "nublado", "bedeckt", "couvert", "阴")
+            45, 48 -> L10n.t("туман", "fog", "niebla", "nebel", "brouillard", "雾")
+            51, 53, 55, 56, 57 -> L10n.t("морось", "drizzle", "llovizna", "nieselregen", "bruine", "毛毛雨")
+            61, 63, 65, 66, 67, 80, 81, 82 -> L10n.t("дождь", "rain", "lluvia", "regen", "pluie", "雨")
+            71, 73, 75, 77, 85, 86 -> L10n.t("снег", "snow", "nieve", "schnee", "neige", "雪")
+            95, 96, 99 -> L10n.t("гроза", "thunderstorm", "tormenta", "gewitter", "orage", "雷雨")
+            else -> L10n.t("облачно", "cloudy", "nuboso", "bewölkt", "nuageux", "多云")
         }
 
         /** Minimal typographic glyph for WMO weather code (monochrome, no emoji). */

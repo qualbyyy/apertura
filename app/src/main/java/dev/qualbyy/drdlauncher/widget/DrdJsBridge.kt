@@ -4,6 +4,7 @@ import android.app.AlarmManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.os.BatteryManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -77,10 +78,10 @@ class DrdJsBridge(
         val hidden = store.getHiddenPackages()
         val arr = JSONArray()
         appRepo.loadApps()
-            .filterNot { it.packageName in hidden }
+            .filterNot { it.key in hidden || it.packageName in hidden }
             .forEach { app ->
-                val label = aliases[app.packageName] ?: app.label
-                arr.put(JSONObject().put("label", label).put("packageName", app.packageName))
+                val label = aliases[app.key] ?: aliases[app.packageName] ?: app.label
+                arr.put(JSONObject().put("label", label).put("packageName", app.packageName).put("key", app.key))
             }
         return arr.toString()
     }
@@ -89,18 +90,34 @@ class DrdJsBridge(
     fun launchApp(packageName: String): Boolean = appRepo.launch(packageName)
 
     @JavascriptInterface
+    fun openUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme !in setOf("http", "https", "mailto", "tel")) return false
+        return runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.applicationContext.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    @JavascriptInterface
     fun findApp(query: String): String {
         val q = query.trim()
         if (q.isEmpty()) return "{}"
         val aliases = store.getAppAliases()
         val hidden = store.getHiddenPackages()
         val match = appRepo.loadApps()
-            .filterNot { it.packageName in hidden }
+            .filterNot { it.key in hidden || it.packageName in hidden }
             .firstOrNull { app ->
-                val label = aliases[app.packageName] ?: app.label
+                val label = aliases[app.key] ?: aliases[app.packageName] ?: app.label
                 SmartSearch.matchesApp(label, q) || app.packageName.lowercase().contains(q.lowercase())
             } ?: return "{}"
-        val label = aliases[match.packageName] ?: match.label
+        val label = aliases[match.key] ?: aliases[match.packageName] ?: match.label
         return JSONObject()
             .put("label", label)
             .put("packageName", match.packageName)
@@ -114,9 +131,9 @@ class DrdJsBridge(
         val aliases = store.getAppAliases()
         val hidden = store.getHiddenPackages()
         val match = appRepo.loadApps()
-            .filterNot { it.packageName in hidden }
+            .filterNot { it.key in hidden || it.packageName in hidden }
             .firstOrNull { app ->
-                val label = aliases[app.packageName] ?: app.label
+                val label = aliases[app.key] ?: aliases[app.packageName] ?: app.label
                 SmartSearch.matchesApp(label, q) || app.packageName.lowercase().contains(q.lowercase())
             } ?: return false
         return appRepo.launch(match.packageName, match.activityName, match.userSerial)
@@ -156,7 +173,10 @@ class DrdJsBridge(
     @JavascriptInterface
     fun haptic() {
         scope.launch(Dispatchers.Main) {
-            webViewProvider()?.let { Haptics.tick(it) }
+            val wv = webViewProvider() ?: return@launch
+            if (wv.isAttachedToWindow) {
+                runCatching { Haptics.tick(wv) }
+            }
         }
     }
 
@@ -168,10 +188,15 @@ class DrdJsBridge(
             val result = aiClient.chat(cfg, prompt)
             val textArg = JSONObject.quote(result.getOrNull() ?: "")
             val errArg = JSONObject.quote(result.exceptionOrNull()?.message ?: "")
-            webViewProvider()?.evaluateJavascript(
-                "window['$callbackName'] && window['$callbackName']($textArg, $errArg);",
-                null
-            )
+            val wv = webViewProvider() ?: return@launch
+            if (wv.isAttachedToWindow) {
+                runCatching {
+                    wv.evaluateJavascript(
+                        "window['$callbackName'] && window['$callbackName']($textArg, $errArg);",
+                        null
+                    )
+                }
+            }
         }
     }
 }

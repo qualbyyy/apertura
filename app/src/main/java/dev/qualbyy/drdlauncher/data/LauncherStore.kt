@@ -21,6 +21,17 @@ class LauncherStore(context: Context) {
     @Volatile
     private var cachedDecryptedApiKey: String? = null
 
+    init {
+        if (!prefs.getBoolean("grid_v2_migrated", false)) {
+            val editor = prefs.edit().putBoolean("grid_v2_migrated", true)
+            if (prefs.contains("board_columns")) {
+                val raw = prefs.getInt("board_columns", 4)
+                editor.putInt("board_columns", (raw * 2).coerceIn(2, 6))
+            }
+            editor.apply()
+        }
+    }
+
     fun isOnboardingDone(): Boolean = prefs.getBoolean("onboarding_done", false)
 
     fun setOnboardingDone(done: Boolean) {
@@ -84,19 +95,7 @@ class LauncherStore(context: Context) {
             SchedulePreset.valueOf(prefs.getString("schedule_preset", SchedulePreset.STANDARD.name)!!)
         }.getOrDefault(SchedulePreset.STANDARD),
         miniWidgetLimit = prefs.getInt("mini_widget_limit", 6).coerceIn(2, 6),
-        boardColumns = run {
-            val raw = prefs.getInt("board_columns", 4)
-            if (!prefs.getBoolean("grid_v2_migrated", false) && prefs.contains("board_columns")) {
-                val migrated = (raw * 2).coerceIn(2, 6)
-                prefs.edit().putInt("board_columns", migrated).putBoolean("grid_v2_migrated", true).apply()
-                migrated
-            } else {
-                if (!prefs.getBoolean("grid_v2_migrated", false)) {
-                    prefs.edit().putBoolean("grid_v2_migrated", true).apply()
-                }
-                raw.coerceIn(2, 6)
-            }
-        },
+        boardColumns = prefs.getInt("board_columns", 4).coerceIn(2, 6),
         boardCardHeightDp = prefs.getInt("board_card_height_dp", 124).coerceIn(48, 220),
         boardGapDp = prefs.getInt("board_gap_dp", 6).coerceIn(0, 16),
         showBoardAddButton = prefs.getBoolean("show_board_add_button", true),
@@ -115,7 +114,8 @@ class LauncherStore(context: Context) {
         appIconOnlinePack = runCatching {
             OnlineIconPack.valueOf(prefs.getString("app_icon_online_pack", OnlineIconPack.LAWNICONS.name)!!)
         }.getOrDefault(OnlineIconPack.LAWNICONS),
-        appIconUseAccent = prefs.getBoolean("app_icon_use_accent", false)
+        appIconUseAccent = prefs.getBoolean("app_icon_use_accent", false),
+        overlayOpacity = prefs.getFloat("overlay_opacity", 0.88f).coerceIn(0.30f, 0.98f)
     )
 
     fun saveAppearance(config: AppearanceConfig) {
@@ -155,6 +155,7 @@ class LauncherStore(context: Context) {
             .putBoolean("app_icon_force_all_mono", config.appIconForceAllMono)
             .putString("app_icon_online_pack", config.appIconOnlinePack.name)
             .putBoolean("app_icon_use_accent", config.appIconUseAccent)
+            .putFloat("overlay_opacity", config.overlayOpacity.coerceIn(0.30f, 0.98f))
             .apply()
     }
 
@@ -198,6 +199,17 @@ class LauncherStore(context: Context) {
         }
         bitmap.recycle()
         outFile.absolutePath
+    }.getOrNull()
+
+    /** Duplicates an existing stored image file so widget copies never share/delete each other's image. */
+    fun duplicateImageFile(sourcePath: String, namePrefix: String = "widget"): String? = runCatching {
+        val src = File(sourcePath)
+        if (!src.exists()) return null
+        val dir = File(appContext.filesDir, "images").apply { mkdirs() }
+        val ext = src.extension.ifBlank { "jpg" }
+        val dst = File(dir, "${namePrefix}_${System.currentTimeMillis()}.$ext")
+        src.copyTo(dst, overwrite = true)
+        dst.absolutePath
     }.getOrNull()
 
     /** Imports a custom app icon preserving alpha transparency as 256px max PNG. */
@@ -436,9 +448,15 @@ class LauncherStore(context: Context) {
             runCatching { File(oldIcon).delete() }
         }
         cachedDecryptedApiKey = cleanKey
+        val encryptedKey = if (cleanKey.isEmpty()) {
+            ""
+        } else {
+            val enc = KeystoreCrypto.encrypt(cleanKey)
+            enc.ifEmpty { prefs.getString("ai_api_key_enc", "") ?: "" }
+        }
         prefs.edit()
             .putString("ai_base_url", config.baseUrl.trim().trimEnd('/'))
-            .putString("ai_api_key_enc", KeystoreCrypto.encrypt(cleanKey))
+            .putString("ai_api_key_enc", encryptedKey)
             .putString("ai_model", config.model.trim())
             .putString("ai_system_prompt", config.systemPrompt.trim())
             .putString("ai_icon_preset", config.iconPreset.name)
@@ -455,7 +473,14 @@ class LauncherStore(context: Context) {
         return runCatching {
             val arr = JSONArray(widgetsFile.readText())
             List(arr.length()) { idx -> WidgetItem.fromJson(arr.getJSONObject(idx)) }
-        }.getOrElse { defaultWidgets() }
+        }.getOrElse {
+            runCatching {
+                if (widgetsFile.exists() && widgetsFile.length() > 0L) {
+                    widgetsFile.copyTo(File(appContext.filesDir, "widgets.json.corrupt"), overwrite = true)
+                }
+            }
+            defaultWidgets()
+        }
     }
 
     fun saveWidgets(widgets: List<WidgetItem>) {
@@ -618,9 +643,20 @@ class LauncherStore(context: Context) {
             payload.aiIconPreset
         }
         saveAiConfig(curAi.copy(iconPreset = safeAiPreset))
-        saveWidgets(payload.widgets.map { w ->
-            if (w.imagePath.isNotBlank() && !File(w.imagePath).exists()) w.copy(imagePath = "") else w
-        })
+        val sanitizedWidgets = payload.widgets.map { w ->
+            var next = if (w.imagePath.isNotBlank() && !File(w.imagePath).exists()) w.copy(imagePath = "") else w
+            if (next.kind == WidgetKind.SYSTEM_WIDGET && next.appWidgetId >= 0) {
+                next = next.copy(appWidgetId = -1)
+            }
+            next
+        }
+        val keptImagePaths = sanitizedWidgets.mapNotNull { it.imagePath.takeIf(String::isNotBlank) }.toSet()
+        getWidgets().forEach { old ->
+            if (old.imagePath.isNotBlank() && old.imagePath !in keptImagePaths) {
+                runCatching { File(old.imagePath).delete() }
+            }
+        }
+        saveWidgets(sanitizedWidgets)
         saveFolders(payload.folders)
         setOnboardingDone(true)
     }
@@ -797,6 +833,7 @@ class LauncherStore(context: Context) {
                 put("appIconForceAllMono", appearance.appIconForceAllMono)
                 put("appIconOnlinePack", appearance.appIconOnlinePack.name)
                 put("appIconUseAccent", appearance.appIconUseAccent)
+                put("overlayOpacity", appearance.overlayOpacity.coerceIn(0.30f, 0.98f).toDouble())
             })
             put("pinned", JSONArray(pinned))
             put("aliases", JSONObject(aliases))
@@ -854,7 +891,8 @@ class LauncherStore(context: Context) {
                 appIconForceAllMono = appObj.optBoolean("appIconForceAllMono", false),
                 appIconOnlinePack = runCatching { OnlineIconPack.valueOf(appObj.optString("appIconOnlinePack")) }
                     .getOrDefault(OnlineIconPack.LAWNICONS),
-                appIconUseAccent = appObj.optBoolean("appIconUseAccent", false)
+                appIconUseAccent = appObj.optBoolean("appIconUseAccent", false),
+                overlayOpacity = appObj.optDouble("overlayOpacity", 0.88).toFloat().coerceIn(0.30f, 0.98f)
             )
             val mode = runCatching { ContextMode.valueOf(root.optString("contextMode")) }.getOrDefault(ContextMode.AUTO)
             val pinnedArr = root.optJSONArray("pinned") ?: JSONArray()

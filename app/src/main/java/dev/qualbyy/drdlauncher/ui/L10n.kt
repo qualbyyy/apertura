@@ -105,6 +105,7 @@ object L10n {
             "• DRD.getMedia() — текущий трек и плеер\n" +
             "• DRD.getApps() / DRD.findApp(q)\n" +
             "• DRD.launchApp(pkg) / DRD.launchAppByName(q)\n" +
+            "• DRD.openUrl(url) — открыть внешнюю ссылку в браузере\n" +
             "• DRD.getStorage(k) / DRD.setStorage(k, v)\n" +
             "• DRD.haptic() — тактильный отклик\n" +
             "• DRD.askAI(prompt, cbName) — запрос к AI\n\n" +
@@ -122,6 +123,7 @@ object L10n {
             "• DRD.getMedia() — active media session\n" +
             "• DRD.getApps() / DRD.findApp(q)\n" +
             "• DRD.launchApp(pkg) / DRD.launchAppByName(q)\n" +
+            "• DRD.openUrl(url) — open external link in browser\n" +
             "• DRD.getStorage(k) / DRD.setStorage(k, v)\n" +
             "• DRD.haptic() — tactile tick\n" +
             "• DRD.askAI(prompt, cbName) — query configured AI\n\n" +
@@ -141,9 +143,27 @@ object L10n {
     val createWidget get() = t("+ создать виджет", "+ create widget", "+ crear widget", "+ widget erstellen", "+ créer widget", "+ 创建小部件")
     val appsTitle get() = t("приложения", "apps", "aplicaciones", "apps", "applications", "应用")
     val searchHint get() = t("поиск приложений...", "search apps...", "buscar apps...", "apps suchen...", "rechercher...", "搜索应用...")
+    val drawerHint get() = t("тап — открыть · удержание — действия", "tap — open · hold — actions", "toca — abrir · mantén — acciones", "tippen — öffnen · halten — aktionen", "toucher — ouvrir · maintenir — actions", "点击打开 · 长按操作")
+    val calcTapCopy get() = t("тап — копировать", "tap to copy", "toca para copiar", "tippen zum kopieren", "toucher pour copier", "点击复制")
     val askAiPrefix get() = t("→ спросить у AI", "→ ask AI", "→ preguntar a IA", "→ KI fragen", "→ demander à l'IA", "→ 询问 AI")
     val searchWebPrefix get() = t("→ искать в браузере", "→ search web", "→ buscar en la web", "→ im Web suchen", "→ rechercher sur le web", "→ 网页搜索")
     val workTag get() = t("раб", "work", "trab", "arbeit", "pro", "工作")
+    val editMenu get() = t("меню", "menu", "menú", "menü", "menu", "菜单")
+    val confirmShort get() = t("точно?", "sure?", "¿seguro?", "sicher?", "sûr ?", "确定？")
+    val homeHintShade get() = t("шторка", "shade", "panel", "leiste", "volet", "通知栏")
+    val homeHintMenu get() = t("меню", "menu", "menú", "menü", "menu", "菜单")
+    val homeHintApps get() = t("приложения", "apps", "apps", "apps", "apps", "应用")
+    val toastExportedHtml get() = t("виджет экспортирован", "widget exported", "widget exportado", "widget exportiert", "widget exporté", "小部件已导出")
+    val toastExportHtmlFail get() = t("не удалось сохранить .html", "failed to save .html", "error al guardar .html", ".html speichern fehlgeschlagen", "échec de sauvegarde .html", "无法保存 .html")
+    val toastBackupSaved get() = t("бэкап сохранён", "backup saved", "copia guardada", "backup gespeichert", "sauvegarde enregistrée", "备份已保存")
+    val toastSaveFail get() = t("не удалось сохранить файл", "failed to save file", "error al guardar", "speichern fehlgeschlagen", "échec de sauvegarde", "保存文件失败")
+    val toastReadFail get() = t("не удалось прочитать файл", "failed to read file", "error al leer archivo", "lesen fehlgeschlagen", "échec de lecture", "读取文件失败")
+    val toastBackupRestored get() = t("бэкап восстановлен", "backup restored", "copia restaurada", "backup wiederhergestellt", "sauvegarde restaurée", "备份已恢复")
+    val toastBackupError get() = t("ошибка бэкапа", "backup error", "error de copia", "backup-fehler", "erreur de sauvegarde", "备份错误")
+    val toastNoSysWidgets get() = t("системных виджетов не найдено", "no system widgets found", "sin widgets del sistema", "keine system-widgets gefunden", "aucun widget système trouvé", "未找到系统小部件")
+    val toastBindWidgetFail get() = t("не удалось привязать виджет", "failed to bind widget", "error al vincular widget", "widget-bindung fehlgeschlagen", "échec de liaison du widget", "绑定小部件失败")
+    val toastIconFail get() = t("не удалось импортировать иконку", "failed to import icon", "error al importar icono", "icon-import fehlgeschlagen", "échec d'import d'icône", "导入图标失败")
+    val toastShortcutAdded get() = t("ярлык добавлен", "shortcut added", "acceso añadido", "verknüpfung hinzugefügt", "raccourci ajouté", "快捷方式已添加")
 
     // App actions
     val appKicker get() = t("ПРИЛОЖЕНИЕ", "APP", "APLICACIÓN", "APP", "APPLICATION", "应用")
@@ -197,7 +217,32 @@ object L10n {
     val weatherLoading get() = t("обновляю погоду...", "loading weather...", "cargando clima...", "wetter wird geladen...", "chargement météo...", "加载天气...")
     val weatherFeels get() = t("ощущается", "feels like", "sensación", "gefühlt", "ressenti", "体感")
     val weatherWind get() = t("ветер", "wind", "viento", "wind", "vent", "风速")
+    val weatherNearby get() = t("рядом", "nearby", "cerca", "in der nähe", "à proximité", "附近")
+    val weatherDefault get() = t("погода", "weather", "clima", "wetter", "météo", "天气")
     val folderEmpty get() = t("в папке пока нет приложений", "no apps in folder yet", "sin apps en la carpeta", "noch keine apps im ordner", "aucune app dans ce dossier", "文件夹暂无应用")
+    val folderDefault get() = t("папка", "folder", "carpeta", "ordner", "dossier", "文件夹")
+    val notePlaceholder get() = t("тапни, чтобы записать мысль", "tap to write a note", "toca para escribir una nota", "tippen für eine notiz", "touchez pour écrire", "点击记录想法")
+    val photoPlaceholder get() = t("тапни — выбери фото", "tap to pick a photo", "toca para elegir foto", "tippen — foto wählen", "touchez — choisir photo", "点击选择照片")
+    val sysWidgetPlaceholder get() = t("тапни — выбери системный виджет", "tap to pick system widget", "toca para elegir widget", "tippen — system-widget wählen", "touchez — choisir widget", "点击选择系统小部件")
+    val appGridPlaceholder get() = t("тапни — выбери приложения", "tap to pick apps", "toca para elegir apps", "tippen — apps wählen", "touchez — choisir apps", "点击选择应用")
+    val untitled get() = t("без названия", "untitled", "sin título", "ohne titel", "sans titre", "无标题")
+    val moreLabel get() = t("ещё", "more", "más", "mehr", "plus", "更多")
+    val aiInputHint get() = t("запрос к ai или идея виджета...", "ask ai or describe a widget...", "pregunta a la ia o pide un widget...", "ki fragen oder widget beschreiben...", "demander à l'ia ou décrire un widget...", "向 AI 提问或描述小部件...")
+    val aiBuildWidget get() = t("создать виджет", "build widget", "crear widget", "widget bauen", "créer widget", "生成小部件")
+    val aiDescribeWidgetToast get() = t("опиши виджет в поле выше", "describe the widget above", "describe el widget arriba", "beschreibe das widget oben", "décrivez le widget ci-dessus", "请在上方描述小部件")
+    val aiGreetingNoKey get() = t(
+        "укажи свой api-ключ (openrouter, openai, gemini, ollama) через «настройки» сверху.\n\nздесь можно общаться с моделью с сохранением контекста или сгенерировать новый виджет в стиле Apertura.",
+        "set your api key (openrouter, openai, gemini, ollama) in settings above.\n\nchat with context or generate a new Apertura-styled widget here."
+    )
+    val aiGreetingReady get() = t(
+        "спроси что угодно — или опиши виджет, который хочешь добавить на экран. тап по ответу копирует текст.",
+        "ask anything — or describe a widget to add to your screen. tap a reply to copy."
+    )
+    val notifEnabledSub get() = t("разрешён · работают точки и виджет музыки", "granted · badges & media widget active", "permitido · insignias y música activos", "erlaubt · punkte & musik-widget aktiv", "autorisé · badges et média actifs", "已授权 · 角标与媒体小部件可用")
+    val notifDisabledSub get() = t("выключен · нажми, чтобы включить", "disabled · tap to enable", "desactivado · toca para activar", "aus · tippen zum aktivieren", "désactivé · toucher pour activer", "未开启 · 点击授权")
+    val pressAgainConfirm get() = t("нажми ещё раз для подтверждения", "tap again to confirm", "toca de nuevo para confirmar", "nochmal tippen zum bestätigen", "touchez encore pour confirmer", "再次点击确认")
+    val copySuffix get() = t("копия", "copy", "copia", "kopie", "copie", "副本")
+    val removeShortcut get() = t("удалить ярлык", "remove shortcut", "quitar acceso", "verknüpfung entfernen", "supprimer raccourci", "移除快捷方式")
 
     // Widget studio & AI feedback
     val studioKicker get() = t("СТУДИЯ ВИДЖЕТОВ", "WIDGET STUDIO", "ESTUDIO DE WIDGETS", "WIDGET-STUDIO", "STUDIO WIDGETS", "小部件工作室")

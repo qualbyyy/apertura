@@ -17,7 +17,6 @@ import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import dev.qualbyy.drdlauncher.data.AiClient
 import dev.qualbyy.drdlauncher.data.AiConfig
 import dev.qualbyy.drdlauncher.data.AiIconPreset
@@ -32,6 +31,7 @@ import dev.qualbyy.drdlauncher.data.AppLanguage
 import dev.qualbyy.drdlauncher.data.AppShortcutItem
 import dev.qualbyy.drdlauncher.data.AppTextScale
 import dev.qualbyy.drdlauncher.data.BatteryFillSide
+import dev.qualbyy.drdlauncher.data.ContextMode
 import dev.qualbyy.drdlauncher.data.ContrastMode
 import dev.qualbyy.drdlauncher.data.DoubleTapAction
 import dev.qualbyy.drdlauncher.data.FolderPreviewMode
@@ -56,7 +56,9 @@ import dev.qualbyy.drdlauncher.widget.WidgetTemplates
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
@@ -76,6 +78,11 @@ class OverlaySheetHost(
     val isOpen: Boolean get() = sheet.isOpen
     fun dismiss() = sheet.dismiss()
     fun handleBack(): Boolean = sheet.handleBack()
+
+    private var refreshNotifStatusAction: (() -> Unit)? = null
+    fun onHostResume() {
+        refreshNotifStatusAction?.invoke()
+    }
 
     fun showSettingsHub(
         store: LauncherStore,
@@ -143,7 +150,7 @@ class OverlaySheetHost(
 
         // TAB 0: главная
         val homeTab = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        homeTab.addView(sheet.metroRow(palette, appearance, L10n.newWidget, "создать или сгенерировать через AI") {
+        homeTab.addView(sheet.metroRow(palette, appearance, L10n.newWidget, L10n.t("создать или сгенерировать через AI", "create or generate with AI")) {
             showWidgetStudio(
                 store = store,
                 aiClient = aiClient,
@@ -185,7 +192,7 @@ class OverlaySheetHost(
         )
 
         val swipeDowns = SwipeDownAction.entries
-        homeTab.addView(sheet.metroSectionLabel("свайп вниз на главном", palette, appearance).apply {
+        homeTab.addView(sheet.metroSectionLabel(L10n.swipeDownLabel, palette, appearance).apply {
             setPadding(0, dp(8), 0, dp(4))
         })
         homeTab.addView(
@@ -201,7 +208,7 @@ class OverlaySheetHost(
             }
         )
 
-        homeTab.addView(sheet.metroSectionLabel("прокрутка виджетов", palette, appearance))
+        homeTab.addView(sheet.metroSectionLabel(L10n.t("прокрутка виджетов", "widget scroll"), palette, appearance))
         val scrolls = ScrollDirection.entries
         homeTab.addView(
             sheet.metroOptionStrip(palette, appearance, scrolls.map { it.label.lowercase() }, scrolls.indexOf(appearance.scrollDirection)) { idx ->
@@ -211,7 +218,7 @@ class OverlaySheetHost(
             }
         )
 
-        homeTab.addView(sheet.metroSectionLabel("выравнивание избранного", palette, appearance))
+        homeTab.addView(sheet.metroSectionLabel(L10n.homeAlignment, palette, appearance))
         val aligns = HomeAlignment.entries
         homeTab.addView(
             sheet.metroOptionStrip(palette, appearance, aligns.map { it.label.lowercase() }, aligns.indexOf(appearance.homeAlignment)) { idx ->
@@ -265,11 +272,14 @@ class OverlaySheetHost(
                 initial = appearance.homeSpacerHeightPct.coerceIn(5, 45).toFloat(),
                 tickStep = 5f,
                 valueFormatter = { "${it.toInt()}%" },
-                resetValue = 25f
+                resetValue = 25f,
+                onChangeFinished = { pct ->
+                    appearance = appearance.copy(homeSpacerHeightPct = pct.toInt().coerceIn(5, 45))
+                    store.saveAppearance(appearance)
+                    onAppearanceChanged()
+                }
             ) { pct ->
                 appearance = appearance.copy(homeSpacerHeightPct = pct.toInt().coerceIn(5, 45))
-                store.saveAppearance(appearance)
-                onAppearanceChanged()
             }
         )
         homeTab.addView(spacerHeightWrap)
@@ -280,7 +290,7 @@ class OverlaySheetHost(
             sheet.metroOptionStrip(
                 palette,
                 appearance,
-                listOf("1 колонка", "2 колонки"),
+                listOf(L10n.t("1 колонка", "1 column"), L10n.t("2 колонки", "2 columns")),
                 pinnedCols.indexOf(appearance.pinnedColumns).coerceAtLeast(0)
             ) { idx ->
                 appearance = appearance.copy(pinnedColumns = pinnedCols[idx])
@@ -290,9 +300,11 @@ class OverlaySheetHost(
         )
 
         val pinnedPkgs = store.getPinnedPackages()
-        val pinnedResolved = pinnedPkgs.mapNotNull { pkg -> allApps.firstOrNull { it.packageName == pkg } }
+        val pinnedResolved = pinnedPkgs.mapNotNull { key ->
+            allApps.firstOrNull { it.key == key || it.packageName == key }
+        }
         if (pinnedResolved.isNotEmpty()) {
-            homeTab.addView(sheet.metroSectionLabel("порядок избранного", palette, appearance))
+            homeTab.addView(sheet.metroSectionLabel(L10n.pinnedOrderLabel, palette, appearance))
             homeTab.addView(
                 sheet.metroDraggableList(
                     palette = palette,
@@ -313,14 +325,19 @@ class OverlaySheetHost(
                             gravity = Gravity.CENTER
                             setOnClickListener {
                                 Haptics.tick(it)
-                                store.togglePin(app.packageName)
+                                val pinKey = if (app.key in store.getPinnedPackages()) app.key else app.packageName
+                                store.togglePin(pinKey)
                                 onWidgetsChanged()
                                 reopenAt(0)
                             }
                         }
                     },
                     onReordered = { reordered ->
-                        store.reorderPinned(reordered.map { it.packageName })
+                        val currentPins = store.getPinnedPackages()
+                        val keys = reordered.map { app ->
+                            if (app.key in currentPins) app.key else app.packageName
+                        }
+                        store.reorderPinned(keys)
                         onWidgetsChanged()
                     }
                 )
@@ -328,9 +345,9 @@ class OverlaySheetHost(
         }
 
         val folders = store.getFolders()
-        homeTab.addView(sheet.metroSectionLabel("папки на главном", palette, appearance))
+        homeTab.addView(sheet.metroSectionLabel(L10n.homeFoldersLabel, palette, appearance))
         homeTab.addView(
-            sheet.metroRow(palette, appearance, "+ создать папку", "сгруппировать закреплённые приложения") {
+            sheet.metroRow(palette, appearance, L10n.t("+ создать папку", "+ new folder"), L10n.t("сгруппировать закреплённые приложения", "group pinned apps")) {
                 showFolderEditorSheet(store, null, allApps, push = true) {
                     pendingHubRefresh = true
                     onWidgetsChanged()
@@ -339,7 +356,7 @@ class OverlaySheetHost(
         )
         folders.forEach { folder ->
             homeTab.addView(
-                sheet.metroRow(palette, appearance, folder.name, "приложений: ${folder.packages.size}") {
+                sheet.metroRow(palette, appearance, folder.name, L10n.t("приложений: ${folder.packages.size}", "apps: ${folder.packages.size}")) {
                     showFolderEditorSheet(store, folder, allApps, push = true) {
                         pendingHubRefresh = true
                         onWidgetsChanged()
@@ -357,14 +374,16 @@ class OverlaySheetHost(
                 val chosen = fonts[idx]
                 if (chosen == FontProfile.CUSTOM && appearance.customFontPath.isBlank()) {
                     onPickFont { uri ->
-                        val p = store.importFont(uri)
-                        if (p != null) {
-                            appearance = appearance.copy(fontProfile = FontProfile.CUSTOM, customFontPath = p)
-                            store.saveAppearance(appearance)
-                            onAppearanceChanged()
-                            reopenAt(1)
-                        } else {
-                            Toast.makeText(context, "не удалось загрузить .ttf/.otf", Toast.LENGTH_SHORT).show()
+                        scope.launch(Dispatchers.Main) {
+                            val p = withContext(Dispatchers.IO) { store.importFont(uri) }
+                            if (p != null) {
+                                appearance = appearance.copy(fontProfile = FontProfile.CUSTOM, customFontPath = p)
+                                store.saveAppearance(appearance)
+                                onAppearanceChanged()
+                                reopenAt(1)
+                            } else {
+                                MetroNotice.show(L10n.t("не удалось загрузить .ttf/.otf", "failed to load .ttf/.otf"))
+                            }
                         }
                     }
                 } else {
@@ -376,15 +395,17 @@ class OverlaySheetHost(
             }
         )
         styleTab.addView(
-            sheet.metroRow(palette, appearance, "загрузить свой шрифт", "форматы .ttf / .otf (например Lytkin)") {
+            sheet.metroRow(palette, appearance, L10n.t("загрузить свой шрифт", "import custom font"), L10n.t("форматы .ttf / .otf", ".ttf / .otf formats")) {
                 onPickFont { uri ->
-                    val p = store.importFont(uri)
-                    if (p != null) {
-                        appearance = appearance.copy(fontProfile = FontProfile.CUSTOM, customFontPath = p)
-                        store.saveAppearance(appearance)
-                        onAppearanceChanged()
-                        reopenAt(1)
-                        Toast.makeText(context, "шрифт применён", Toast.LENGTH_SHORT).show()
+                    scope.launch(Dispatchers.Main) {
+                        val p = withContext(Dispatchers.IO) { store.importFont(uri) }
+                        if (p != null) {
+                            appearance = appearance.copy(fontProfile = FontProfile.CUSTOM, customFontPath = p)
+                            store.saveAppearance(appearance)
+                            onAppearanceChanged()
+                            reopenAt(1)
+                            MetroNotice.show(L10n.t("шрифт применён", "font applied"))
+                        }
                     }
                 }
             }
@@ -462,11 +483,12 @@ class OverlaySheetHost(
 
         fun autoSyncOnlineIfEmpty(pack: OnlineIconPack) {
             val mgr = iconManager ?: return
-            if (mgr.getIndexedCount(pack) > 0) return
-            Toast.makeText(context, "загружаю индекс ${pack.label}...", Toast.LENGTH_SHORT).show()
             scope.launch(Dispatchers.Main) {
-                mgr.syncOnlineIndex(pack).onSuccess { count ->
-                    Toast.makeText(context, "✓ ${pack.label}: $count иконок", Toast.LENGTH_SHORT).show()
+                val count = withContext(Dispatchers.IO) { mgr.getIndexedCount(pack) }
+                if (count > 0) return@launch
+                MetroNotice.show(L10n.t("загружаю индекс ${pack.label}...", "loading ${pack.label} index..."))
+                mgr.syncOnlineIndex(pack).onSuccess { synced ->
+                    MetroNotice.show(L10n.t("✓ ${pack.label}: $synced иконок", "✓ ${pack.label}: $synced icons"))
                     onAppearanceChanged()
                 }
             }
@@ -529,74 +551,115 @@ class OverlaySheetHost(
                 autoSyncOnlineIfEmpty(appearance.appIconOnlinePack)
             }
         )
-        val initialCount = iconManager?.getIndexedCount(appearance.appIconOnlinePack) ?: 0
-        onlinePackWrap.addView(
-            sheet.metroRow(
-                palette,
-                appearance,
-                L10n.syncIconIndex,
-                if (initialCount > 0) "в индексе: $initialCount приложений" else "скачать базу иконок из интернета"
-            ) { subTv ->
-                val mgr = iconManager ?: return@metroRow
-                subTv?.text = "загружаю индекс ${appearance.appIconOnlinePack.label}..."
-                scope.launch(Dispatchers.Main) {
-                    mgr.syncOnlineIndex(appearance.appIconOnlinePack)
-                        .onSuccess { count ->
-                            subTv?.text = "✓ в индексе: $count приложений"
-                            Haptics.confirm(styleTab)
-                            onAppearanceChanged()
-                        }
-                        .onFailure { err ->
-                            subTv?.text = "ошибка: ${err.message}"
-                        }
+        val cachedCount = iconManager?.getCachedIndexedCount(appearance.appIconOnlinePack)
+        val syncRow = sheet.metroRow(
+            palette,
+            appearance,
+            L10n.syncIconIndex,
+            if ((cachedCount ?: 0) > 0) L10n.t("в индексе: $cachedCount приложений", "indexed: $cachedCount apps") else L10n.t("скачать базу иконок из интернета", "download online icon index")
+        ) { subTv ->
+            val mgr = iconManager ?: return@metroRow
+            subTv?.text = L10n.t("загружаю индекс ${appearance.appIconOnlinePack.label}...", "loading ${appearance.appIconOnlinePack.label} index...")
+            scope.launch(Dispatchers.Main) {
+                mgr.syncOnlineIndex(appearance.appIconOnlinePack)
+                    .onSuccess { count ->
+                        subTv?.text = L10n.t("✓ в индексе: $count приложений", "✓ indexed: $count apps")
+                        Haptics.confirm(styleTab)
+                        onAppearanceChanged()
+                    }
+                    .onFailure { err ->
+                        subTv?.text = "${L10n.t("ошибка", "error")}: ${err.message}"
+                    }
+            }
+        }
+        onlinePackWrap.addView(syncRow)
+        if (cachedCount == null && iconManager != null) {
+            val packToCheck = appearance.appIconOnlinePack
+            val subTv = syncRow.getChildAt(1) as? TextView
+            scope.launch(Dispatchers.Main) {
+                val c = withContext(Dispatchers.IO) { iconManager.getIndexedCount(packToCheck) }
+                if (c > 0 && appearance.appIconOnlinePack == packToCheck) {
+                    subTv?.text = L10n.t("в индексе: $c приложений", "indexed: $c apps")
                 }
             }
-        )
+        }
         iconDetailsWrap.addView(onlinePackWrap)
         styleTab.addView(iconDetailsWrap)
 
         // TAB 2: обои
         val wallpaperTab = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        wallpaperTab.addView(sheet.metroRow(palette, appearance, "выбрать фото из галереи", "установить собственное изображение фоном") {
+        wallpaperTab.addView(sheet.metroRow(palette, appearance, L10n.t("выбрать фото из галереи", "pick photo from gallery"), L10n.t("установить собственное изображение фоном", "set a custom background image")) {
             onPickPhoto { uri ->
-                val path = store.importImage(uri, "wall")
-                if (path != null) {
-                    val cur = store.getWallpaperConfig()
-                    store.saveWallpaperConfig(cur.copy(customImagePath = path))
-                    onWallpaperChanged()
-                    reopenAt(2)
+                scope.launch(Dispatchers.Main) {
+                    val path = withContext(Dispatchers.IO) { store.importImage(uri, "wall") }
+                    if (path != null) {
+                        val cur = store.getWallpaperConfig()
+                        store.saveWallpaperConfig(cur.copy(customImagePath = path))
+                        onWallpaperChanged()
+                        reopenAt(2)
+                    }
                 }
             }
         })
-        wallpaperTab.addView(sheet.metroRow(palette, appearance, "системные обои", "использовать обои Android с параллаксом") {
+        wallpaperTab.addView(sheet.metroRow(palette, appearance, L10n.t("системные обои", "system wallpaper"), L10n.t("использовать обои Android с параллаксом", "use Android wallpaper with parallax")) {
             val cur = store.getWallpaperConfig()
             store.saveWallpaperConfig(cur.copy(customImagePath = ""))
             onWallpaperChanged()
             reopenAt(2)
         })
 
-        val curScrim = store.getWallpaperConfig().scrimAlpha
-        wallpaperTab.addView(sheet.metroSectionLabel("затемнение обоев", palette, appearance))
+        wallpaperTab.addView(sheet.metroSectionLabel(L10n.t("затемнение меню и папок", "menu & folder opacity", "opacidad de menús", "menü-deckkraft", "opacité des menus", "菜单与文件夹不透明度"), palette, appearance))
+        wallpaperTab.addView(
+            sheet.metroSlider(
+                palette = palette,
+                appearance = appearance,
+                min = 0.30f,
+                max = 0.98f,
+                initial = appearance.overlayOpacity,
+                tickStep = 0.08f,
+                resetValue = 0.88f,
+                onChangeFinished = { opacity ->
+                    appearance = appearance.copy(overlayOpacity = opacity)
+                    store.saveAppearance(appearance)
+                    val liveBg = WallpaperThemeEngine.sheetBgColor(palette.isLightBackdrop, opacity)
+                    sheet.updateSheetBackground(liveBg)
+                    onScrimChanged?.invoke(opacity)
+                }
+            ) { opacity ->
+                val liveBg = WallpaperThemeEngine.sheetBgColor(palette.isLightBackdrop, opacity)
+                sheet.updateSheetBackground(liveBg)
+                onScrimChanged?.invoke(opacity)
+            }
+        )
+
+        var lastCommittedScrim = store.getWallpaperConfig().scrimAlpha
+        wallpaperTab.addView(sheet.metroSectionLabel(L10n.t("затемнение обоев", "wallpaper dim", "oscurecer fondo", "hintergrund abdunkeln", "assombrir le fond", "壁纸压暗"), palette, appearance))
         wallpaperTab.addView(
             sheet.metroSlider(
                 palette = palette,
                 appearance = appearance,
                 min = 0f,
                 max = 0.85f,
-                initial = curScrim,
-                tickStep = 0.10f
-            ) { alpha ->
-                val cur = store.getWallpaperConfig()
-                store.saveWallpaperConfig(cur.copy(scrimAlpha = alpha))
-                if (onScrimChanged != null) {
-                    onScrimChanged(alpha)
-                } else {
-                    onWallpaperChanged()
+                initial = lastCommittedScrim,
+                tickStep = 0.10f,
+                onChangeFinished = { alpha ->
+                    val crossedThreshold = (lastCommittedScrim < 0.45f) != (alpha < 0.45f)
+                    lastCommittedScrim = alpha
+                    val cur = store.getWallpaperConfig()
+                    store.saveWallpaperConfig(cur.copy(scrimAlpha = alpha))
+                    if (crossedThreshold && appearance.contrastMode == ContrastMode.AUTO) {
+                        onWallpaperChanged()
+                        reopenAt(2)
+                    } else {
+                        onWallpaperChanged()
+                    }
                 }
+            ) { _ ->
+                // Applied on release in onChangeFinished to avoid 60fps page rebuilds
             }
         )
         wallpaperTab.addView(
-            sheet.metroToggleRow(palette, appearance, "размытие под меню", appearance.blurEnabled) { on ->
+            sheet.metroToggleRow(palette, appearance, L10n.t("размытие под меню", "blur behind menus"), appearance.blurEnabled) { on ->
                 appearance = appearance.copy(blurEnabled = on)
                 store.saveAppearance(appearance)
                 onAppearanceChanged()
@@ -682,25 +745,25 @@ class OverlaySheetHost(
         }
 
         if (miniList.isNotEmpty()) {
-            widgetsTab.addView(sheet.metroSectionLabel("мини-виджеты (главный экран)", palette, appearance))
+            widgetsTab.addView(sheet.metroSectionLabel(L10n.t("мини-виджеты (главный экран)", "mini widgets (home screen)"), palette, appearance))
             addDraggableWidgetGroup(WidgetPlacement.MINI, miniList)
         }
         if (boardList.isNotEmpty()) {
-            widgetsTab.addView(sheet.metroSectionLabel("экран виджетов", palette, appearance))
+            widgetsTab.addView(sheet.metroSectionLabel(L10n.t("экран виджетов", "widget board"), palette, appearance))
             addDraggableWidgetGroup(WidgetPlacement.BOARD, boardList)
         }
         if (fullList.isNotEmpty()) {
-            widgetsTab.addView(sheet.metroSectionLabel("полноэкранные страницы", palette, appearance))
+            widgetsTab.addView(sheet.metroSectionLabel(L10n.t("полноэкранные страницы", "fullscreen pages"), palette, appearance))
             addDraggableWidgetGroup(WidgetPlacement.FULLSCREEN, fullList)
         }
 
-        widgetsTab.addView(sheet.metroSectionLabel("экран виджетов · сетка", palette, appearance))
+        widgetsTab.addView(sheet.metroSectionLabel(L10n.t("экран виджетов · сетка", "widget board · grid"), palette, appearance))
         val colOpts = listOf(2, 3, 4, 6)
         widgetsTab.addView(
             sheet.metroOptionStrip(
                 palette,
                 appearance,
-                colOpts.map { "$it кол." },
+                colOpts.map { L10n.t("$it кол.", "$it col") },
                 colOpts.indexOf(appearance.boardColumns).coerceAtLeast(0)
             ) { idx ->
                 appearance = appearance.copy(boardColumns = colOpts[idx])
@@ -708,7 +771,7 @@ class OverlaySheetHost(
                 onAppearanceChanged()
             }
         )
-        widgetsTab.addView(sheet.metroSectionLabel("высота карточек экрана виджетов", palette, appearance))
+        widgetsTab.addView(sheet.metroSectionLabel(L10n.t("высота карточек экрана виджетов", "board card height"), palette, appearance))
         widgetsTab.addView(
             sheet.metroSlider(
                 palette = palette,
@@ -718,14 +781,17 @@ class OverlaySheetHost(
                 initial = appearance.boardCardHeightDp.toFloat(),
                 tickStep = 12f,
                 valueFormatter = { "${it.toInt()} dp" },
-                resetValue = 124f
+                resetValue = 124f,
+                onChangeFinished = { h ->
+                    appearance = appearance.copy(boardCardHeightDp = h.toInt().coerceIn(48, 220))
+                    store.saveAppearance(appearance)
+                    onAppearanceChanged()
+                }
             ) { h ->
                 appearance = appearance.copy(boardCardHeightDp = h.toInt().coerceIn(48, 220))
-                store.saveAppearance(appearance)
-                onAppearanceChanged()
             }
         )
-        widgetsTab.addView(sheet.metroSectionLabel("отступы сетки экрана виджетов", palette, appearance))
+        widgetsTab.addView(sheet.metroSectionLabel(L10n.t("отступы сетки экрана виджетов", "board grid gap"), palette, appearance))
         widgetsTab.addView(
             sheet.metroSlider(
                 palette = palette,
@@ -735,11 +801,14 @@ class OverlaySheetHost(
                 initial = appearance.boardGapDp.toFloat(),
                 tickStep = 2f,
                 valueFormatter = { "${it.toInt()} dp" },
-                resetValue = 6f
+                resetValue = 6f,
+                onChangeFinished = { gap ->
+                    appearance = appearance.copy(boardGapDp = gap.toInt().coerceIn(0, 16))
+                    store.saveAppearance(appearance)
+                    onAppearanceChanged()
+                }
             ) { gap ->
                 appearance = appearance.copy(boardGapDp = gap.toInt().coerceIn(0, 16))
-                store.saveAppearance(appearance)
-                onAppearanceChanged()
             }
         )
 
@@ -749,9 +818,9 @@ class OverlaySheetHost(
         var selectedAiIconPreset = currentAi.iconPreset
         var selectedAiCustomIconPath = currentAi.customIconPath
         val baseUrlInput = sheet.metroInput("https://openrouter.ai/api/v1", currentAi.baseUrl, palette, appearance)
-        val apiKeyInput = sheet.metroInput("sk-... (шифруется в keystore)", currentAi.apiKey, palette, appearance, password = true)
+        val apiKeyInput = sheet.metroInput(L10n.t("sk-... (шифруется в keystore)", "sk-... (encrypted in keystore)"), currentAi.apiKey, palette, appearance, password = true)
         val modelInput = sheet.metroInput("openai/gpt-4o-mini", currentAi.model, palette, appearance)
-        val sysPromptInput = sheet.metroInput("системный промпт", currentAi.systemPrompt, palette, appearance, multiline = true)
+        val sysPromptInput = sheet.metroInput(L10n.t("системный промпт", "system prompt"), currentAi.systemPrompt, palette, appearance, multiline = true)
 
         val presets = listOf(
             Triple("OpenRouter", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"),
@@ -763,7 +832,7 @@ class OverlaySheetHost(
             currentAi.baseUrl.trim().trimEnd('/').equals(it.second, ignoreCase = true)
         }.coerceAtLeast(0)
 
-        aiTab.addView(sheet.metroSectionLabel("провайдер ai", palette, appearance))
+        aiTab.addView(sheet.metroSectionLabel(L10n.t("провайдер ai", "ai provider"), palette, appearance))
         var refreshIconRef: (() -> Unit)? = null
         aiTab.addView(
             sheet.metroOptionStrip(palette, appearance, presets.map { it.first }, initialPresetIdx) { idx ->
@@ -793,10 +862,10 @@ class OverlaySheetHost(
                 AiProviderIconDrawable.createView(context, draftAi, palette.accent, dp(32)),
                 FrameLayout.LayoutParams(dp(32), dp(32), Gravity.CENTER)
             )
-            iconLabelTv.text = "активная иконка: ${draftAi.resolvedIconPreset().label}"
+            iconLabelTv.text = "${L10n.t("активная иконка", "active icon")}: ${draftAi.resolvedIconPreset().label}"
         }
 
-        aiTab.addView(sheet.metroSectionLabel("иконка ai", palette, appearance))
+        aiTab.addView(sheet.metroSectionLabel(L10n.t("иконка ai", "ai icon"), palette, appearance))
         val iconPreviewRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -809,28 +878,34 @@ class OverlaySheetHost(
         refreshAiIconPreview()
 
         val iconPresets = AiIconPreset.entries
+        var selectAiIconStrip: ((Int) -> Unit)? = null
         aiTab.addView(
             sheet.metroOptionStrip(
                 palette,
                 appearance,
                 iconPresets.map { it.label },
-                iconPresets.indexOf(selectedAiIconPreset)
+                iconPresets.indexOf(selectedAiIconPreset),
+                onControllerReady = { selectAiIconStrip = it }
             ) { idx ->
                 val chosen = iconPresets[idx]
                 if (chosen == AiIconPreset.CUSTOM && selectedAiCustomIconPath.isBlank()) {
                     onPickPhoto { uri ->
-                        val path = store.importImage(uri, "ai_icon")
-                        if (path != null) {
-                            selectedAiCustomIconPath = path
-                            selectedAiIconPreset = AiIconPreset.CUSTOM
-                            store.saveAiConfig(
-                                store.getAiConfig().copy(
-                                    iconPreset = selectedAiIconPreset,
-                                    customIconPath = selectedAiCustomIconPath
+                        scope.launch(Dispatchers.Main) {
+                            val path = withContext(Dispatchers.IO) { store.importImage(uri, "ai_icon") }
+                            if (path != null) {
+                                selectedAiCustomIconPath = path
+                                selectedAiIconPreset = AiIconPreset.CUSTOM
+                                store.saveAiConfig(
+                                    store.getAiConfig().copy(
+                                        iconPreset = selectedAiIconPreset,
+                                        customIconPath = selectedAiCustomIconPath
+                                    )
                                 )
-                            )
-                            refreshAiIconPreview()
-                            onWidgetsChanged()
+                                refreshAiIconPreview()
+                                onWidgetsChanged()
+                            } else {
+                                selectAiIconStrip?.invoke(iconPresets.indexOf(selectedAiIconPreset))
+                            }
                         }
                     }
                 } else {
@@ -850,35 +925,38 @@ class OverlaySheetHost(
             sheet.metroRow(
                 palette,
                 appearance,
-                "загрузить свою иконку",
-                if (selectedAiCustomIconPath.isNotBlank()) File(selectedAiCustomIconPath).name else "выбрать картинку из галереи"
+                L10n.t("загрузить свою иконку", "import custom icon"),
+                if (selectedAiCustomIconPath.isNotBlank()) File(selectedAiCustomIconPath).name else L10n.t("выбрать картинку из галереи", "pick image from gallery")
             ) { subTv ->
                 onPickPhoto { uri ->
-                    val path = store.importImage(uri, "ai_icon")
-                    if (path != null) {
-                        selectedAiCustomIconPath = path
-                        selectedAiIconPreset = AiIconPreset.CUSTOM
-                        subTv?.text = File(path).name
-                        store.saveAiConfig(
-                            store.getAiConfig().copy(
-                                iconPreset = selectedAiIconPreset,
-                                customIconPath = selectedAiCustomIconPath
+                    scope.launch(Dispatchers.Main) {
+                        val path = withContext(Dispatchers.IO) { store.importImage(uri, "ai_icon") }
+                        if (path != null) {
+                            selectedAiCustomIconPath = path
+                            selectedAiIconPreset = AiIconPreset.CUSTOM
+                            selectAiIconStrip?.invoke(iconPresets.indexOf(AiIconPreset.CUSTOM))
+                            subTv?.text = File(path).name
+                            store.saveAiConfig(
+                                store.getAiConfig().copy(
+                                    iconPreset = selectedAiIconPreset,
+                                    customIconPath = selectedAiCustomIconPath
+                                )
                             )
-                        )
-                        refreshAiIconPreview()
-                        onWidgetsChanged()
-                        Toast.makeText(context, "иконка AI обновлена", Toast.LENGTH_SHORT).show()
+                            refreshAiIconPreview()
+                            onWidgetsChanged()
+                            MetroNotice.show(L10n.t("иконка AI обновлена", "AI icon updated"))
+                        }
                     }
                 }
             }
         )
         aiTab.addView(sheet.metroSectionLabel("base url", palette, appearance))
         aiTab.addView(baseUrlInput)
-        aiTab.addView(sheet.metroSectionLabel("api ключ", palette, appearance))
+        aiTab.addView(sheet.metroSectionLabel(L10n.t("api ключ", "api key"), palette, appearance))
         aiTab.addView(apiKeyInput)
-        aiTab.addView(sheet.metroSectionLabel("модель", palette, appearance))
+        aiTab.addView(sheet.metroSectionLabel(L10n.t("модель", "model"), palette, appearance))
         aiTab.addView(modelInput)
-        val fetchModelsBtn = sheet.metroButton("выбрать из списка провайдера", palette, appearance, primary = false) {}
+        val fetchModelsBtn = sheet.metroButton(L10n.t("выбрать из списка провайдера", "pick from provider list"), palette, appearance, primary = false) {}
         fetchModelsBtn.setOnClickListener {
             Haptics.tick(it)
             val draftCfg = AiConfig(
@@ -888,14 +966,14 @@ class OverlaySheetHost(
                 systemPrompt = sysPromptInput.text.toString()
             )
             fetchModelsBtn.isEnabled = false
-            fetchModelsBtn.text = "загружаю модели..."
+            fetchModelsBtn.text = L10n.t("загружаю модели...", "loading models...")
             scope.launch(Dispatchers.Main) {
                 val res = aiClient.fetchModels(draftCfg)
                 fetchModelsBtn.isEnabled = true
-                fetchModelsBtn.text = "выбрать из списка провайдера"
+                fetchModelsBtn.text = L10n.t("выбрать из списка провайдера", "pick from provider list")
                 res.onSuccess { models ->
                     if (models.isEmpty()) {
-                        Toast.makeText(context, "провайдер вернул пустой список моделей", Toast.LENGTH_SHORT).show()
+                        MetroNotice.show(L10n.t("провайдер вернул пустой список моделей", "provider returned an empty model list"))
                     } else {
                         showModelPickerSheet(store, models, modelInput.text.toString()) { chosen ->
                             modelInput.setText(chosen)
@@ -903,7 +981,7 @@ class OverlaySheetHost(
                         }
                     }
                 }.onFailure { err ->
-                    Toast.makeText(context, "не удалось загрузить модели: ${err.message}", Toast.LENGTH_LONG).show()
+                    MetroNotice.show(L10n.t("не удалось загрузить модели: ${err.message}", "failed to load models: ${err.message}"), longDuration = true)
                 }
             }
         }
@@ -913,7 +991,7 @@ class OverlaySheetHost(
                 dp(Ds.TOUCH_MIN_DP)
             ).apply { bottomMargin = dp(8) }
         })
-        aiTab.addView(sheet.metroSectionLabel("системный промпт", palette, appearance))
+        aiTab.addView(sheet.metroSectionLabel(L10n.t("системный промпт", "system prompt"), palette, appearance))
         aiTab.addView(sysPromptInput)
 
         val aiStatusView = TextView(context).apply {
@@ -930,7 +1008,7 @@ class OverlaySheetHost(
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(4); bottomMargin = dp(12) }
         }
-        val testBtn = sheet.metroButton("проверить", palette, appearance, primary = false) {}
+        val testBtn = sheet.metroButton(L10n.t("проверить", "test"), palette, appearance, primary = false) {}
         testBtn.setOnClickListener {
             Haptics.tick(it)
             val draftCfg = AiConfig(
@@ -940,24 +1018,24 @@ class OverlaySheetHost(
                 systemPrompt = sysPromptInput.text.toString()
             )
             testBtn.isEnabled = false
-            testBtn.text = "проверка..."
+            testBtn.text = L10n.t("проверка...", "testing...")
             aiStatusView.visibility = View.VISIBLE
             aiStatusView.setTextColor(palette.sheetInkSecondary)
-            aiStatusView.text = "отправляю тестовый запрос..."
+            aiStatusView.text = L10n.t("отправляю тестовый запрос...", "sending test request...")
             scope.launch(Dispatchers.Main) {
                 val res = aiClient.testConnection(draftCfg)
                 testBtn.isEnabled = true
-                testBtn.text = "проверить"
+                testBtn.text = L10n.t("проверить", "test")
                 res.onSuccess { ms ->
                     aiStatusView.setTextColor(palette.accent)
-                    aiStatusView.text = "подключение ок · ${ms} мс"
+                    aiStatusView.text = L10n.t("подключение ок · ${ms} мс", "connected · ${ms} ms")
                 }.onFailure { err ->
                     aiStatusView.setTextColor(palette.danger)
-                    aiStatusView.text = "ошибка: ${err.message}"
+                    aiStatusView.text = "${L10n.t("ошибка", "error")}: ${err.message}"
                 }
             }
         }
-        val saveAiBtn = sheet.metroButton("сохранить", palette, appearance, primary = true) {
+        val saveAiBtn = sheet.metroButton(L10n.save, palette, appearance, primary = true) {
             store.saveAiConfig(
                 AiConfig(
                     baseUrl = baseUrlInput.text.toString(),
@@ -970,7 +1048,7 @@ class OverlaySheetHost(
             )
             refreshAiIconPreview()
             onWidgetsChanged()
-            Toast.makeText(context, "настройки ai сохранены", Toast.LENGTH_SHORT).show()
+            MetroNotice.show(L10n.t("настройки ai сохранены", "AI settings saved"))
         }
         aiBtnRow.addView(testBtn.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(Ds.TOUCH_MIN_DP), 1f).apply { marginEnd = dp(10) }
@@ -980,30 +1058,30 @@ class OverlaySheetHost(
         })
         aiTab.addView(aiBtnRow)
 
-        aiTab.addView(sheet.metroRow(palette, appearance, "очистить историю AI-чата", "начать диалог на AI-экране с чистого листа") {
+        aiTab.addView(sheet.metroRow(palette, appearance, L10n.t("очистить историю AI-чата", "clear AI chat history"), L10n.t("начать диалог на AI-экране с чистого листа", "start a fresh AI conversation")) {
             renderer.clearAiChatHistory()
             onWidgetsChanged()
-            Toast.makeText(context, "история очищена", Toast.LENGTH_SHORT).show()
+            MetroNotice.show(L10n.t("история очищена", "history cleared"))
         })
 
         // TAB 5: система
         val systemTab = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 
-        systemTab.addView(sheet.metroSectionLabel("список приложений и поиск", palette, appearance))
+        systemTab.addView(sheet.metroSectionLabel(L10n.t("список приложений и поиск", "app drawer & search"), palette, appearance))
         systemTab.addView(
-            sheet.metroToggleRow(palette, appearance, "клавиатура при открытии списка", appearance.autoOpenKeyboard) { on ->
+            sheet.metroToggleRow(palette, appearance, L10n.t("клавиатура при открытии списка", "open keyboard with drawer"), appearance.autoOpenKeyboard) { on ->
                 appearance = appearance.copy(autoOpenKeyboard = on)
                 store.saveAppearance(appearance)
             }
         )
         systemTab.addView(
-            sheet.metroToggleRow(palette, appearance, "автозапуск при 1 совпадении", appearance.autoLaunchSingle) { on ->
+            sheet.metroToggleRow(palette, appearance, L10n.t("автозапуск при 1 совпадении", "auto-launch single match"), appearance.autoLaunchSingle) { on ->
                 appearance = appearance.copy(autoLaunchSingle = on)
                 store.saveAppearance(appearance)
             }
         )
         systemTab.addView(
-            sheet.metroToggleRow(palette, appearance, "калькулятор в строке поиска", appearance.searchCalculator) { on ->
+            sheet.metroToggleRow(palette, appearance, L10n.t("калькулятор в строке поиска", "calculator in search bar"), appearance.searchCalculator) { on ->
                 appearance = appearance.copy(searchCalculator = on)
                 store.saveAppearance(appearance)
             }
@@ -1013,11 +1091,11 @@ class OverlaySheetHost(
             sheet.metroRow(
                 palette,
                 appearance,
-                "скрытые приложения",
-                if (hiddenPkgs.isEmpty()) "нет скрытых" else "скрыто: ${hiddenPkgs.size} · выбрать для возврата"
+                L10n.t("скрытые приложения", "hidden apps"),
+                if (hiddenPkgs.isEmpty()) L10n.t("нет скрытых", "none hidden") else L10n.t("скрыто: ${hiddenPkgs.size} · выбрать для возврата", "hidden: ${hiddenPkgs.size} · tap to restore")
             ) {
                 if (hiddenPkgs.isEmpty()) {
-                    Toast.makeText(context, "скрытых приложений нет", Toast.LENGTH_SHORT).show()
+                    MetroNotice.show(L10n.t("скрытых приложений нет", "no hidden apps"))
                 } else {
                     showHiddenAppsSheet(store, allApps, onChanged = {
                         pendingHubRefresh = true
@@ -1027,7 +1105,7 @@ class OverlaySheetHost(
             }
         )
 
-        systemTab.addView(sheet.metroSectionLabel("уведомления и медиа", palette, appearance))
+        systemTab.addView(sheet.metroSectionLabel(L10n.t("уведомления и медиа", "notifications & media"), palette, appearance))
         val badgeStyles = NotificationBadgeStyle.entries
         systemTab.addView(
             sheet.metroOptionStrip(
@@ -1040,25 +1118,29 @@ class OverlaySheetHost(
                 store.saveAppearance(appearance)
                 onAppearanceChanged()
                 if (badgeStyles[idx] != NotificationBadgeStyle.OFF && !AperturaNotificationService.isEnabled(context)) {
-                    Toast.makeText(context, "разреши доступ к уведомлениям ниже", Toast.LENGTH_SHORT).show()
+                    MetroNotice.show(L10n.t("разреши доступ к уведомлениям ниже", "allow notification access below"))
                 }
             }
         )
         val notifGranted = AperturaNotificationService.isEnabled(context)
-        systemTab.addView(
-            sheet.metroRow(
-                palette,
-                appearance,
-                "доступ к уведомлениям",
-                if (notifGranted) "разрешён · работают точки и виджет музыки" else "выключен · нажми, чтобы включить"
-            ) {
-                runCatching {
-                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                }
+        val notifRow = sheet.metroRow(
+            palette,
+            appearance,
+            L10n.t("доступ к уведомлениям", "notification access"),
+            if (notifGranted) L10n.notifEnabledSub else L10n.notifDisabledSub
+        ) {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
             }
-        )
+        }
+        val notifSubTv = notifRow.getChildAt(1) as? TextView
+        refreshNotifStatusAction = {
+            val enabledNow = AperturaNotificationService.isEnabled(context)
+            notifSubTv?.text = if (enabledNow) L10n.notifEnabledSub else L10n.notifDisabledSub
+        }
+        systemTab.addView(notifRow)
 
-        systemTab.addView(sheet.metroSectionLabel("тактильная вибрация", palette, appearance))
+        systemTab.addView(sheet.metroSectionLabel(L10n.t("тактильная вибрация", "haptic feedback"), palette, appearance))
         val hapticLevels = HapticStrength.entries
         systemTab.addView(
             sheet.metroOptionStrip(
@@ -1080,29 +1162,29 @@ class OverlaySheetHost(
             }
         )
 
-        systemTab.addView(sheet.metroSectionLabel("бэкап и сброс", palette, appearance))
-        systemTab.addView(sheet.metroRow(palette, appearance, "экспорт настроек и виджетов (.json)", "api-ключ не включается ради безопасности") {
+        systemTab.addView(sheet.metroSectionLabel(L10n.t("бэкап и сброс", "backup & reset"), palette, appearance))
+        systemTab.addView(sheet.metroRow(palette, appearance, L10n.t("экспорт настроек и виджетов (.json)", "export settings & widgets (.json)"), L10n.t("api-ключ не включается ради безопасности", "api key is excluded for security")) {
             onExportBackup()
         })
-        systemTab.addView(sheet.metroRow(palette, appearance, "импорт из бэкапа (.json)", "восстановить стиль, приложения и виджеты") {
+        systemTab.addView(sheet.metroRow(palette, appearance, L10n.t("импорт из бэкапа (.json)", "import from backup (.json)"), L10n.t("восстановить стиль, приложения и виджеты", "restore style, apps & widgets")) {
             onImportBackup()
         })
 
         var armedReset = false
         systemTab.addView(
-            sheet.metroRow(palette, appearance, "сбросить виджеты к стандартным", "вернёт исходный набор мини и полноэкранных виджетов", isDanger = true) { subTv ->
+            sheet.metroRow(palette, appearance, L10n.t("сбросить виджеты к стандартным", "reset default widgets"), L10n.t("вернёт исходный набор мини и полноэкранных виджетов", "restores starter mini & fullscreen widgets"), isDanger = true) { subTv ->
                 if (!armedReset) {
                     armedReset = true
-                    subTv?.text = "нажми ещё раз в течение 3 сек для подтверждения"
+                    subTv?.text = L10n.t("нажми ещё раз в течение 3 сек для подтверждения", "tap again within 3s to confirm")
                     subTv?.postDelayed({
                         armedReset = false
-                        subTv.text = "вернёт исходный набор мини и полноэкранных виджетов"
+                        subTv.text = L10n.t("вернёт исходный набор мини и полноэкранных виджетов", "restores starter mini & fullscreen widgets")
                     }, 3000L)
                 } else {
                     armedReset = false
                     store.resetDefaultWidgets()
                     onWidgetsChanged()
-                    Toast.makeText(context, "виджеты сброшены", Toast.LENGTH_SHORT).show()
+                    MetroNotice.show(L10n.t("виджеты сброшены", "widgets reset"))
                     reopenAt(5)
                 }
             }
@@ -1126,21 +1208,24 @@ class OverlaySheetHost(
             }
         )
 
-        systemTab.addView(sheet.metroSectionLabel("система Android", palette, appearance))
-        systemTab.addView(sheet.metroRow(palette, appearance, "стартовая настройка", "пройти мастер запуска заново") {
+        systemTab.addView(sheet.metroSectionLabel(L10n.t("система Android", "Android system"), palette, appearance))
+        systemTab.addView(sheet.metroRow(palette, appearance, L10n.t("стартовая настройка", "onboarding wizard"), L10n.t("пройти мастер запуска заново", "run setup wizard again")) {
             dismiss()
             onRelaunchOnboarding()
         })
-        systemTab.addView(sheet.metroRow(palette, appearance, "лаунчер по умолчанию", "выбрать Apertura в системе") {
+        systemTab.addView(sheet.metroRow(palette, appearance, L10n.t("лаунчер по умолчанию", "default launcher"), L10n.t("выбрать Apertura в системе", "set Apertura as default home")) {
             runCatching { context.startActivity(Intent(Settings.ACTION_HOME_SETTINGS)) }
         })
-        systemTab.addView(sheet.metroRow(palette, appearance, "настройки устройства", "открыть системные настройки Android") {
+        systemTab.addView(sheet.metroRow(palette, appearance, L10n.t("настройки устройства", "device settings"), L10n.t("открыть системные настройки Android", "open Android system settings")) {
             runCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS)) }
         })
 
         systemTab.addView(sheet.metroSectionLabel(L10n.aboutSection, palette, appearance))
+        val versionName = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "4.0"
         systemTab.addView(
-            sheet.metroRow(palette, appearance, "Apertura v1", L10n.aboutSubtitle) {}
+            sheet.metroRow(palette, appearance, "Apertura v$versionName", L10n.aboutSubtitle) {}
         )
         systemTab.addView(
             sheet.metroRow(palette, appearance, L10n.telegramLabel, L10n.openLinkSub) {
@@ -1200,7 +1285,7 @@ class OverlaySheetHost(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(Ds.SPACE_LG), dp(4), dp(Ds.SPACE_LG), dp(16))
         }
-        val searchInput = sheet.metroInput("поиск модели (${models.size})...", "", palette, appearance)
+        val searchInput = sheet.metroInput(L10n.t("поиск модели (${models.size})...", "search model (${models.size})..."), "", palette, appearance)
         root.addView(searchInput)
 
         val listScroll = ScrollView(context).apply {
@@ -1216,7 +1301,7 @@ class OverlaySheetHost(
             val q = query.trim().lowercase(Locale.getDefault())
             val filtered = if (q.isEmpty()) models else models.filter { it.lowercase(Locale.getDefault()).contains(q) }
             filtered.take(120).forEach { modelId ->
-                val sub = if (modelId.equals(currentModel.trim(), ignoreCase = true)) "выбрана сейчас" else null
+                val sub = if (modelId.equals(currentModel.trim(), ignoreCase = true)) L10n.t("выбрана сейчас", "currently active") else null
                 listCol.addView(sheet.metroRow(palette, appearance, modelId, sub) {
                     sheet.popOrDismiss()
                     onSelected(modelId)
@@ -1227,16 +1312,17 @@ class OverlaySheetHost(
         searchInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                renderList(s?.toString() ?: "")
+                val q = s?.toString() ?: ""
+                searchInput.post { renderList(q) }
             }
             override fun afterTextChanged(s: Editable?) {}
         })
 
         sheet.presentFull(
-            kicker = "МОДЕЛИ AI",
+            kicker = L10n.t("МОДЕЛИ AI", "AI MODELS"),
             palette = palette,
             appearance = appearance,
-            headerView = sheet.metroHeader("выбор модели", palette, appearance),
+            headerView = sheet.metroHeader(L10n.t("выбор модели", "select model"), palette, appearance),
             bodyView = root,
             push = true
         )
@@ -1253,7 +1339,7 @@ class OverlaySheetHost(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(Ds.SPACE_LG), dp(4), dp(Ds.SPACE_LG), dp(16))
         }
-        val searchInput = sheet.metroInput("поиск виджета (${providers.size})...", "", palette, appearance)
+        val searchInput = sheet.metroInput(L10n.t("поиск виджета (${providers.size})...", "search widget (${providers.size})..."), "", palette, appearance)
         root.addView(searchInput)
 
         val listScroll = ScrollView(context).apply {
@@ -1283,16 +1369,17 @@ class OverlaySheetHost(
         searchInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                renderList(s?.toString() ?: "")
+                val q = s?.toString() ?: ""
+                searchInput.post { renderList(q) }
             }
             override fun afterTextChanged(s: Editable?) {}
         })
 
         sheet.presentFull(
-            kicker = "ВИДЖЕТЫ ANDROID",
+            kicker = L10n.t("ВИДЖЕТЫ ANDROID", "ANDROID WIDGETS"),
             palette = palette,
             appearance = appearance,
-            headerView = sheet.metroHeader("выбор виджета", palette, appearance),
+            headerView = sheet.metroHeader(L10n.t("выбор виджета", "pick widget"), palette, appearance),
             bodyView = root,
             push = true
         )
@@ -1308,22 +1395,22 @@ class OverlaySheetHost(
         val hiddenSet = store.getHiddenPackages()
         val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 
-        hiddenSet.forEach { pkg ->
-            val label = allApps.firstOrNull { it.packageName == pkg }?.label ?: pkg
-            box.addView(sheet.metroRow(palette, appearance, label, "вернуть в список") {
-                store.toggleHidden(pkg)
+        hiddenSet.forEach { key ->
+            val label = allApps.firstOrNull { it.key == key || it.packageName == key }?.label ?: key
+            box.addView(sheet.metroRow(palette, appearance, label, L10n.t("вернуть в список", "restore to list")) {
+                store.toggleHidden(key)
                 onChanged()
                 sheet.popOrDismiss()
             })
         }
 
         sheet.presentPanel(
-            kicker = "СИСТЕМА",
-            title = "скрытые приложения",
+            kicker = L10n.t("СИСТЕМА", "SYSTEM"),
+            title = L10n.t("скрытые приложения", "hidden apps"),
             palette = palette,
             appearance = appearance,
             content = box,
-            footerActions = listOf("показать все" to {
+            footerActions = listOf(L10n.t("показать все", "unhide all") to {
                 store.unhideAll()
                 onChanged()
                 sheet.popOrDismiss()
@@ -1345,35 +1432,108 @@ class OverlaySheetHost(
         val appearance = store.getAppearance()
         val palette = WallpaperThemeEngine.resolvePalette(context, store.getWallpaperConfig(), appearance)
         val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val resolved = folder.packages.mapNotNull { key ->
-            allApps.firstOrNull { it.key == key || it.packageName == key }
-        }
-        val cols = folder.columns.coerceIn(1, 3)
+        var currentFolder = folder
         val iconTint = if (appearance.appIconUseAccent) palette.accent else palette.sheetInk
 
-        if (resolved.isEmpty()) {
-            box.addView(TextView(context).apply {
-                text = L10n.folderEmpty
-                Ds.applyBody(this, appearance, palette.sheetInkMuted, 14f)
-                setPadding(0, dp(8), 0, dp(8))
+        fun resolveApps(f: AppFolder): List<AppEntry> = f.packages.mapNotNull { key ->
+            allApps.firstOrNull { it.key == key || it.packageName == key }
+        }
+
+        fun renderFolderBody() {
+            val latest = store.getFolders().firstOrNull { it.id == folder.id }
+            if (latest == null) {
+                sheet.popOrDismiss()
+                return
+            }
+            currentFolder = latest
+            box.removeAllViews()
+            val resolved = resolveApps(currentFolder)
+            val cols = currentFolder.columns.coerceIn(1, 3)
+            if (resolved.isEmpty()) {
+                box.addView(TextView(context).apply {
+                    text = L10n.folderEmpty
+                    Ds.applyBody(this, appearance, palette.sheetInkMuted, 14f)
+                    setPadding(0, dp(8), 0, dp(8))
+                })
+            } else {
+                addFolderAppGrid(box, resolved, cols, appearance, palette, iconManager, scope, iconTint, onLaunchApp, onLongClickApp)
+            }
+        }
+        renderFolderBody()
+
+        val footerList = buildList<Pair<String, () -> Unit>> {
+            add(L10n.t("порядок", "reorder", "ordenar", "sortieren", "trier", "排序") to {
+                val resolved = resolveApps(currentFolder)
+                if (resolved.size <= 1) {
+                    MetroNotice.show(L10n.t("нужно минимум 2 приложения", "add at least 2 apps first"))
+                } else {
+                    showAppsReorderSheet(
+                        store = store,
+                        title = currentFolder.name,
+                        apps = resolved,
+                        originalKeys = currentFolder.packages
+                    ) { reorderedKeys ->
+                        currentFolder = currentFolder.copy(packages = reorderedKeys)
+                        store.upsertFolder(currentFolder)
+                        onChanged()
+                    }
+                }
             })
-        } else {
-            addFolderAppGrid(box, resolved, cols, appearance, palette, iconManager, scope, iconTint, onLaunchApp, onLongClickApp)
+            add(L10n.configure to {
+                showFolderEditorSheet(store, currentFolder, allApps, push = true) {
+                    onChanged()
+                }
+            })
         }
 
         sheet.presentPanel(
             kicker = L10n.folderKicker,
-            title = folder.name,
+            title = currentFolder.name,
             palette = palette,
             appearance = appearance,
             content = box,
-            footerActions = listOf(
-                L10n.configure to {
-                    showFolderEditorSheet(store, folder, allApps, push = true) {
-                        onChanged()
+            footerActions = footerList
+        )
+        sheet.setTopOnReveal { renderFolderBody() }
+    }
+
+    private fun showAppsReorderSheet(
+        store: LauncherStore,
+        title: String,
+        apps: List<AppEntry>,
+        originalKeys: List<String>,
+        onReordered: (List<String>) -> Unit
+    ) {
+        val appearance = store.getAppearance()
+        val palette = WallpaperThemeEngine.resolvePalette(context, store.getWallpaperConfig(), appearance)
+        val wrap = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        wrap.addView(
+            sheet.metroDraggableList(
+                palette = palette,
+                items = apps,
+                buildContent = { app ->
+                    TextView(context).apply {
+                        text = if (app.isWorkProfile) Ds.withWorkBadge(context, app.label, palette.sheetInk) else app.label
+                        Ds.applySettingTitle(this, appearance, palette.sheetInk)
+                        setPadding(0, dp(10), 0, dp(10))
                     }
+                },
+                onReordered = { reordered ->
+                    val keys = reordered.map { app ->
+                        if (app.key in originalKeys) app.key else app.packageName
+                    }
+                    onReordered(keys)
                 }
             )
+        )
+        sheet.presentPanel(
+            kicker = L10n.t("ПОРЯДОК", "REORDER", "ORDENAR", "SORTIEREN", "TRIER", "排序"),
+            title = title,
+            palette = palette,
+            appearance = appearance,
+            content = wrap,
+            footerActions = listOf(L10n.done to { sheet.popOrDismiss() }),
+            push = true
         )
     }
 
@@ -1385,21 +1545,24 @@ class OverlaySheetHost(
         scope: CoroutineScope? = null,
         onLaunchApp: (AppEntry) -> Unit,
         onLongClickApp: ((AppEntry) -> Unit)? = null,
-        onEditWidget: () -> Unit
+        onEditWidget: () -> Unit,
+        onChanged: () -> Unit = {}
     ) {
         val appearance = store.getAppearance()
         val palette = WallpaperThemeEngine.resolvePalette(context, store.getWallpaperConfig(), appearance)
         val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val keys = item.body.split(",").map { it.trim() }.filter { it.isNotBlank() }
-            .ifEmpty { store.getPinnedPackages() }
+        var currentItem = item
         val aliases = store.getAppAliases()
         val cached = store.getPinnedLabelCache()
         val shortcuts = store.getPinnedShortcuts()
         val pm = context.packageManager
-        val cols = item.folderColumns.coerceIn(1, 3)
         val iconTint = if (appearance.appIconUseAccent) palette.accent else palette.sheetInk
 
-        val resolvedList = keys.map { rawKey ->
+        fun resolveGridKeys(w: WidgetItem): List<String> =
+            w.body.split(",").map { it.trim() }.filter { it.isNotBlank() }
+                .ifEmpty { store.getPinnedPackages() }
+
+        fun resolveGridApps(keys: List<String>): List<AppEntry> = keys.map { rawKey ->
             allApps.firstOrNull { it.key == rawKey || it.packageName == rawKey } ?: run {
                 if (rawKey.startsWith("shortcut:")) {
                     val sc = shortcuts.firstOrNull { it.key == rawKey }
@@ -1424,28 +1587,62 @@ class OverlaySheetHost(
             }
         }
 
-        if (resolvedList.isEmpty()) {
-            box.addView(TextView(context).apply {
-                text = L10n.folderEmpty
-                Ds.applyBody(this, appearance, palette.sheetInkMuted, 14f)
-                setPadding(0, dp(8), 0, dp(8))
+        fun renderGridBody() {
+            val latest = store.getWidgets().firstOrNull { it.id == item.id }
+            if (latest == null) {
+                sheet.popOrDismiss()
+                return
+            }
+            currentItem = latest
+            box.removeAllViews()
+            val resolvedList = resolveGridApps(resolveGridKeys(currentItem))
+            val cols = currentItem.folderColumns.coerceIn(1, 3)
+            if (resolvedList.isEmpty()) {
+                box.addView(TextView(context).apply {
+                    text = L10n.folderEmpty
+                    Ds.applyBody(this, appearance, palette.sheetInkMuted, 14f)
+                    setPadding(0, dp(8), 0, dp(8))
+                })
+            } else {
+                addFolderAppGrid(box, resolvedList, cols, appearance, palette, iconManager, scope, iconTint, onLaunchApp, onLongClickApp)
+            }
+        }
+        renderGridBody()
+
+        val initialCount = resolveGridKeys(currentItem).size
+        val gridFooters = buildList<Pair<String, () -> Unit>> {
+            add(L10n.t("порядок", "reorder", "ordenar", "sortieren", "trier", "排序") to {
+                val keys = resolveGridKeys(currentItem)
+                val resolvedList = resolveGridApps(keys)
+                if (resolvedList.size <= 1) {
+                    MetroNotice.show(L10n.t("нужно минимум 2 приложения", "add at least 2 apps first"))
+                } else {
+                    showAppsReorderSheet(
+                        store = store,
+                        title = currentItem.title.ifBlank { L10n.folderDefault },
+                        apps = resolvedList,
+                        originalKeys = keys
+                    ) { reorderedKeys ->
+                        currentItem = currentItem.copy(body = reorderedKeys.joinToString(","))
+                        store.upsertWidget(currentItem)
+                        onChanged()
+                    }
+                }
             })
-        } else {
-            addFolderAppGrid(box, resolvedList, cols, appearance, palette, iconManager, scope, iconTint, onLaunchApp, onLongClickApp)
+            add(L10n.configure to {
+                onEditWidget()
+            })
         }
 
         sheet.presentPanel(
-            kicker = "${L10n.folderKicker} · ${resolvedList.size}",
-            title = item.title.ifBlank { "папка" },
+            kicker = "${L10n.folderKicker} · $initialCount",
+            title = currentItem.title.ifBlank { L10n.folderDefault },
             palette = palette,
             appearance = appearance,
             content = box,
-            footerActions = listOf(
-                L10n.configure to {
-                    onEditWidget()
-                }
-            )
+            footerActions = gridFooters
         )
+        sheet.setTopOnReveal { renderGridBody() }
     }
 
     private fun addFolderAppGrid(
@@ -1478,7 +1675,6 @@ class OverlaySheetHost(
                 if (onLongClickApp != null) {
                     row.setOnLongClickListener {
                         Haptics.longPress(it)
-                        dismiss()
                         onLongClickApp(app)
                         true
                     }
@@ -1514,7 +1710,6 @@ class OverlaySheetHost(
                     if (onLongClickApp != null) {
                         setOnLongClickListener {
                             Haptics.longPress(it)
-                            dismiss()
                             onLongClickApp(app)
                             true
                         }
@@ -1543,57 +1738,179 @@ class OverlaySheetHost(
     ) {
         val appearance = store.getAppearance()
         val palette = WallpaperThemeEngine.resolvePalette(context, store.getWallpaperConfig(), appearance)
+        val scroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(Ds.SPACE_LG), dp(4), dp(Ds.SPACE_LG), dp(16))
+            setPadding(dp(Ds.SPACE_LG), dp(4), dp(Ds.SPACE_LG), dp(24))
         }
-        val nameInput = sheet.metroInput("название папки", existing?.name ?: "", palette, appearance)
-        val searchInput = sheet.metroInput("поиск приложений...", "", palette, appearance)
-        root.addView(sheet.metroSectionLabel("название", palette, appearance))
+        scroll.addView(root)
+        val nameInput = sheet.metroInput(L10n.t("название папки", "folder name"), existing?.name ?: "", palette, appearance)
+        root.addView(sheet.metroSectionLabel(L10n.t("название", "name"), palette, appearance))
         root.addView(nameInput)
         var selectedFolderCols = (existing?.columns ?: 1).coerceIn(1, 3)
+        var selectedFolderIcon = existing?.icon ?: ""
+        val selectedPkgs = (existing?.packages ?: emptyList()).toMutableList()
         val fColOpts = listOf(1, 2, 3)
-        root.addView(sheet.metroSectionLabel("колонки в папке", palette, appearance))
+        root.addView(sheet.metroSectionLabel(L10n.t("иконка папки", "folder icon", "icono de carpeta", "ordner-symbol", "icône du dossier", "文件夹图标"), palette, appearance))
+        root.addView(buildFolderIconPicker(selectedFolderIcon, palette, appearance) { nextIcon ->
+            selectedFolderIcon = nextIcon
+        })
+        root.addView(sheet.metroSectionLabel(L10n.t("колонки в папке", "folder columns", "columnas", "spalten", "colonnes", "文件夹列数"), palette, appearance))
         root.addView(
             sheet.metroOptionStrip(
                 palette,
                 appearance,
-                listOf("1 кол.", "2 кол.", "3 кол."),
+                listOf(L10n.t("1 кол.", "1 col"), L10n.t("2 кол.", "2 col"), L10n.t("3 кол.", "3 col")),
                 fColOpts.indexOf(selectedFolderCols).coerceAtLeast(0)
             ) { idx -> selectedFolderCols = fColOpts[idx] }
         )
-        root.addView(sheet.metroSectionLabel("приложения в папке", palette, appearance))
-        root.addView(searchInput)
+        root.addView(sheet.metroSectionLabel(L10n.t("приложения в папке", "apps in folder"), palette, appearance))
+        fun appsSummary(): String =
+            if (selectedPkgs.isEmpty()) L10n.t("нажми, чтобы выбрать приложения", "tap to pick apps")
+            else L10n.t("выбрано: ${selectedPkgs.size} · изменить список", "selected: ${selectedPkgs.size} · edit list")
+        root.addView(
+            sheet.metroRow(
+                palette,
+                appearance,
+                L10n.t("выбрать приложения", "select apps"),
+                appsSummary()
+            ) { subTv ->
+                showAppMultiPickerSheet(
+                    store = store,
+                    title = nameInput.text.toString().trim().ifBlank { L10n.t("приложения в папке", "apps in folder") },
+                    allApps = allApps,
+                    selectedKeys = selectedPkgs
+                ) {
+                    subTv?.text = appsSummary()
+                }
+            }
+        )
 
-        val selectedPkgs = (existing?.packages ?: emptyList()).toMutableSet()
+        val actions = buildList<Pair<String, () -> Unit>> {
+            if (existing != null) {
+                add(L10n.delete to {
+                    store.deleteFolder(existing.id)
+                    onSaved()
+                    sheet.popOrDismiss()
+                })
+            }
+            add(L10n.save to {
+                val folder = AppFolder(
+                    id = existing?.id ?: java.util.UUID.randomUUID().toString().take(8),
+                    name = nameInput.text.toString().trim().ifBlank { L10n.folderDefault },
+                    packages = selectedPkgs.distinct(),
+                    columns = selectedFolderCols,
+                    icon = selectedFolderIcon
+                )
+                store.upsertFolder(folder)
+                onSaved()
+                sheet.popOrDismiss()
+            })
+        }
+
+        sheet.presentFull(
+            kicker = L10n.folderKicker,
+            palette = palette,
+            appearance = appearance,
+            headerView = sheet.metroHeader(if (existing == null) L10n.t("новая папка", "new folder") else existing.name, palette, appearance),
+            bodyView = scroll,
+            footerActions = actions,
+            push = push
+        )
+    }
+
+    /** Dedicated full-screen multi-select app picker with search & clear button (Samsung Keyboard safe). */
+    fun showAppMultiPickerSheet(
+        store: LauncherStore,
+        title: String,
+        allApps: List<AppEntry>,
+        selectedKeys: MutableList<String>,
+        onUpdated: () -> Unit
+    ) {
+        val appearance = store.getAppearance()
+        val palette = WallpaperThemeEngine.resolvePalette(context, store.getWallpaperConfig(), appearance)
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(Ds.SPACE_LG), dp(4), dp(Ds.SPACE_LG), dp(12))
+        }
+
+        val searchRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val searchInput = sheet.metroInput(L10n.searchHint, "", palette, appearance).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val clearBtn = TextView(context).apply {
+            text = "✕"
+            Ds.applyLabel(this, appearance, palette.sheetInkMuted, 14f)
+            minimumWidth = dp(44)
+            minimumHeight = dp(44)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setOnClickListener {
+                Haptics.tick(it)
+                searchInput.setText("")
+            }
+        }
+        searchRow.addView(searchInput)
+        searchRow.addView(clearBtn)
+        root.addView(searchRow)
+
+        val countLabel = TextView(context).apply {
+            Ds.applyMicro(this, appearance, palette.accent)
+            setPadding(0, 0, 0, dp(6))
+        }
+        root.addView(countLabel)
+
         val listScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isFocusableInTouchMode = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        val listCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val listCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            isFocusableInTouchMode = false
+        }
         listScroll.addView(listCol)
         root.addView(listScroll)
 
+        fun updateCount() {
+            countLabel.text = L10n.t("выбрано: ${selectedKeys.size}", "selected: ${selectedKeys.size}")
+        }
+
         fun renderApps(query: String) {
+            updateCount()
             listCol.removeAllViews()
             val q = query.trim()
             val filtered = if (q.isEmpty()) {
-                allApps.sortedByDescending { it.packageName in selectedPkgs }
+                allApps.sortedByDescending { it.key in selectedKeys || (it.userSerial == 0L && it.packageName in selectedKeys) }
             } else {
                 allApps.filter { SmartSearch.matchesApp(it.label, q) }
             }
             filtered.forEach { app ->
-                val chosen = app.packageName in selectedPkgs
+                val chosen = app.key in selectedKeys || (app.userSerial == 0L && app.packageName in selectedKeys)
                 val rawLabel = if (chosen) "✓  ${app.label}" else app.label
                 listCol.addView(
                     sheet.metroRow(
                         palette,
                         appearance,
                         rawLabel,
-                        if (chosen) "в папке" else null
+                        if (chosen) L10n.t("выбрано", "selected") else null
                     ) {
-                        if (app.packageName in selectedPkgs) selectedPkgs.remove(app.packageName)
-                        else selectedPkgs.add(app.packageName)
+                        if (chosen) {
+                            selectedKeys.remove(app.key)
+                            if (app.userSerial == 0L) selectedKeys.remove(app.packageName)
+                        } else if (app.key !in selectedKeys) {
+                            selectedKeys.add(app.key)
+                        }
+                        onUpdated()
                         renderApps(searchInput.text.toString())
                     }.also { row ->
                         if (app.isWorkProfile) {
@@ -1607,40 +1924,24 @@ class OverlaySheetHost(
         searchInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                renderApps(s?.toString() ?: "")
+                val q = s?.toString() ?: ""
+                clearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
+                searchInput.post { renderApps(q) }
             }
             override fun afterTextChanged(s: Editable?) {}
         })
 
-        val actions = buildList<Pair<String, () -> Unit>> {
-            if (existing != null) {
-                add(L10n.delete to {
-                    store.deleteFolder(existing.id)
-                    onSaved()
-                    sheet.popOrDismiss()
-                })
-            }
-            add(L10n.save to {
-                val folder = AppFolder(
-                    id = existing?.id ?: java.util.UUID.randomUUID().toString().take(8),
-                    name = nameInput.text.toString().trim().ifBlank { "Папка" },
-                    packages = selectedPkgs.toList(),
-                    columns = selectedFolderCols
-                )
-                store.upsertFolder(folder)
-                onSaved()
-                sheet.popOrDismiss()
-            })
-        }
-
         sheet.presentFull(
-            kicker = "ПАПКА",
+            kicker = L10n.appsTitle.uppercase(),
             palette = palette,
             appearance = appearance,
-            headerView = sheet.metroHeader(if (existing == null) "новая папка" else existing.name, palette, appearance),
+            headerView = sheet.metroHeader(title, palette, appearance),
             bodyView = root,
-            footerActions = actions,
-            push = push
+            footerActions = listOf(L10n.done to {
+                onUpdated()
+                sheet.popOrDismiss()
+            }),
+            push = true
         )
     }
 
@@ -1652,17 +1953,17 @@ class OverlaySheetHost(
         val appearance = store.getAppearance()
         val palette = WallpaperThemeEngine.resolvePalette(context, store.getWallpaperConfig(), appearance)
         val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val input = sheet.metroInput("текст заметки...", item.body, palette, appearance, multiline = true)
+        val input = sheet.metroInput(L10n.t("текст заметки...", "note text..."), item.body, palette, appearance, multiline = true)
         box.addView(input)
 
         sheet.presentPanel(
-            kicker = "ЗАМЕТКА",
+            kicker = L10n.t("ЗАМЕТКА", "NOTE"),
             title = item.title.lowercase(Locale("ru")),
             palette = palette,
             appearance = appearance,
             content = box,
             footerActions = listOf(
-                "сохранить" to {
+                L10n.save to {
                     store.upsertWidget(item.copy(body = input.text.toString().trim()))
                     dismiss()
                     onSaved()
@@ -1681,6 +1982,7 @@ class OverlaySheetHost(
         onLaunchShortcut: ((AppShortcutItem) -> Unit)? = null,
         onPickCustomIcon: (((String) -> Unit) -> Unit)? = null,
         onUninstall: (() -> Unit)? = null,
+        onStartDragReorder: (() -> Unit)? = null,
         onAppDetails: () -> Unit,
         onChanged: () -> Unit
     ) {
@@ -1723,7 +2025,7 @@ class OverlaySheetHost(
                         draftOverride = AppIconOverride(AppIconOverrideMode.CUSTOM, savedPath)
                         store.setAppIconOverride(app.key, draftOverride)
                         onChanged()
-                        Toast.makeText(context, "иконка обновлена", Toast.LENGTH_SHORT).show()
+                        MetroNotice.show(L10n.t("иконка обновлена", "icon updated"))
                     }
                 } else {
                     draftOverride = draftOverride.copy(mode = chosen)
@@ -1736,6 +2038,17 @@ class OverlaySheetHost(
         val pinnedList = store.getPinnedPackages()
         val pinKey = if (app.key in pinnedList) app.key else app.packageName
         val pinnedIdx = if (isPinned) pinnedList.indexOf(pinKey) else -1
+        if (pinnedIdx >= 0 && pinnedList.size > 1 && onStartDragReorder != null) {
+            box.addView(sheet.metroRow(
+                palette,
+                appearance,
+                L10n.t("переместить на главном", "reorder on home", "ordenar en inicio", "auf start sortieren", "réorganiser sur l'accueil", "在主页排序"),
+                L10n.t("перетащить пальцем в списке", "drag to reorder pinned apps", "arrastra para ordenar", "zum sortieren ziehen", "glisser pour trier", "拖动排序")
+            ) {
+                dismiss()
+                onStartDragReorder()
+            })
+        }
         if (pinnedIdx > 0) {
             box.addView(sheet.metroRow(palette, appearance, L10n.moveUp) {
                 store.movePinned(pinKey, -1)
@@ -1775,7 +2088,7 @@ class OverlaySheetHost(
             box.addView(sheet.metroRow(
                 palette,
                 appearance,
-                if (app.shortcutId.isNotBlank()) "удалить ярлык" else L10n.uninstallApp
+                if (app.shortcutId.isNotBlank()) L10n.removeShortcut else L10n.uninstallApp
             ) {
                 dismiss()
                 onUninstall()
@@ -1849,13 +2162,18 @@ class OverlaySheetHost(
         var selectedFolderCols = existing?.folderColumns ?: 2
         var selectedFolderExpandable = existing?.folderExpandable ?: true
         var selectedFolderPreview = existing?.folderPreviewMode ?: FolderPreviewMode.PREVIEW_LIST
+        var selectedFolderIcon = existing?.folderIcon ?: ""
         var selectedWeatherCity = existing?.weatherCity ?: ""
         var selectedWeatherLat = existing?.weatherLat ?: Double.NaN
         var selectedWeatherLon = existing?.weatherLon ?: Double.NaN
         var selectedWeatherUseLoc = existing?.weatherUseLocation ?: false
         val selectedAppGridPkgs = (existing?.takeIf { it.kind == WidgetKind.APP_GRID }?.body ?: "")
             .split(",").map { it.trim() }.filter { it.isNotBlank() }.toMutableSet()
+        val initialAppWidgetId = existing?.appWidgetId ?: -1
+        val initialImagePath = existing?.imagePath ?: ""
+        var studioCommitted = false
         var activeAiJob: Job? = null
+        var previewDebounceJob: Job? = null
         var studioClosed = false
 
         fun previewHeightPx(): Int = dp(if (selectedPlacement == WidgetPlacement.FULLSCREEN) 210 else 152)
@@ -1873,16 +2191,16 @@ class OverlaySheetHost(
             ).apply { bottomMargin = dp(8) }
         }
 
-        val titleInput = sheet.metroInput("название виджета", existing?.title ?: "", palette, appearance)
+        val titleInput = sheet.metroInput(L10n.t("название виджета", "widget title"), existing?.title ?: "", palette, appearance)
         val bodyInput = sheet.metroInput(
-            "текст или минуты",
+            L10n.t("текст или минуты", "text or minutes"),
             if (existing?.kind == WidgetKind.TIMER) existing.subtitle else existing?.body ?: "",
             palette,
             appearance
         )
-        val captionInput = sheet.metroInput("подпись на фото (необязательно)", existing?.body ?: "", palette, appearance)
+        val captionInput = sheet.metroInput(L10n.t("подпись на фото (необязательно)", "photo caption (optional)"), existing?.body ?: "", palette, appearance)
         val codeInput = sheet.metroInput(
-            "html/css/js (используй var(--drd-*))",
+            L10n.t("html/css/js (используй var(--drd-*))", "html/css/js (use var(--drd-*))"),
             existing?.htmlCode?.ifBlank { WidgetTemplates.SWISS_CLOCK } ?: WidgetTemplates.SWISS_CLOCK,
             palette,
             appearance,
@@ -1904,8 +2222,10 @@ class OverlaySheetHost(
                 title = titleInput.text.toString().trim().ifBlank { selectedKind.label },
                 placement = selectedPlacement,
                 kind = selectedKind,
+                modes = existing?.modes ?: setOf(ContextMode.MORNING, ContextMode.FOCUS, ContextMode.NIGHT),
                 subtitle = if (selectedKind == WidgetKind.TIMER) bodyInput.text.toString().trim().ifBlank { "25" } else "",
                 body = rawBody,
+                accentHex = existing?.accentHex ?: "#F6F6F3",
                 htmlCode = if (selectedKind == WidgetKind.HTML_CUSTOM) codeInput.text.toString() else "",
                 imagePath = if (selectedKind == WidgetKind.PHOTO) selectedImagePath else "",
                 align = selectedAlign,
@@ -1920,6 +2240,7 @@ class OverlaySheetHost(
                 folderColumns = selectedFolderCols,
                 folderExpandable = selectedFolderExpandable,
                 folderPreviewMode = selectedFolderPreview,
+                folderIcon = selectedFolderIcon,
                 weatherCity = selectedWeatherCity,
                 weatherLat = selectedWeatherLat,
                 weatherLon = selectedWeatherLon,
@@ -1961,7 +2282,7 @@ class OverlaySheetHost(
 
         val spanSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val dimOpts = listOf(1, 2, 3, 4)
-        spanSection.addView(sheet.metroSectionLabel("ширина в сетке (1–4)", palette, appearance))
+        spanSection.addView(sheet.metroSectionLabel(L10n.t("ширина в сетке (1–4)", "grid width (1–4)"), palette, appearance))
         spanSection.addView(
             sheet.metroOptionStrip(
                 palette,
@@ -1973,7 +2294,7 @@ class OverlaySheetHost(
                 refreshPreview()
             }
         )
-        spanSection.addView(sheet.metroSectionLabel("высота в сетке (1–4)", palette, appearance))
+        spanSection.addView(sheet.metroSectionLabel(L10n.t("высота в сетке (1–4)", "grid height (1–4)"), palette, appearance))
         spanSection.addView(
             sheet.metroOptionStrip(
                 palette,
@@ -1987,9 +2308,9 @@ class OverlaySheetHost(
         )
 
         val placements = listOf(
-            WidgetPlacement.FULLSCREEN to "полноэкранный",
-            WidgetPlacement.MINI to "главная (мини)",
-            WidgetPlacement.BOARD to "экран виджетов"
+            WidgetPlacement.FULLSCREEN to L10n.t("полноэкранный", "fullscreen"),
+            WidgetPlacement.MINI to L10n.t("главная (мини)", "home (mini)"),
+            WidgetPlacement.BOARD to L10n.t("экран виджетов", "widget board")
         )
         val placementSeg = sheet.metroOptionStrip(
             palette,
@@ -2005,7 +2326,7 @@ class OverlaySheetHost(
 
         val layoutSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val aligns = WidgetAlign.entries
-        layoutSection.addView(sheet.metroSectionLabel("положение", palette, appearance))
+        layoutSection.addView(sheet.metroSectionLabel(L10n.t("положение", "alignment"), palette, appearance))
         layoutSection.addView(
             sheet.metroOptionStrip(
                 palette,
@@ -2017,7 +2338,7 @@ class OverlaySheetHost(
                 refreshPreview()
             }
         )
-        layoutSection.addView(sheet.metroSectionLabel("масштаб", palette, appearance))
+        layoutSection.addView(sheet.metroSectionLabel(L10n.t("масштаб", "scale"), palette, appearance))
         layoutSection.addView(
             sheet.metroSlider(
                 palette = palette,
@@ -2026,16 +2347,25 @@ class OverlaySheetHost(
                 max = 2.20f,
                 initial = selectedScale,
                 tickStep = 0.10f,
-                resetValue = 1.0f
+                resetValue = 1.0f,
+                onChangeFinished = { nextScale ->
+                    previewDebounceJob?.cancel()
+                    selectedScale = nextScale
+                    refreshPreview()
+                }
             ) { nextScale ->
                 selectedScale = nextScale
-                refreshPreview()
+                previewDebounceJob?.cancel()
+                previewDebounceJob = scope.launch(Dispatchers.Main) {
+                    delay(90L)
+                    refreshPreview()
+                }
             }
         )
 
         fun tapAppDisplayLabel(pkg: String): String {
-            if (pkg.isBlank()) return "по умолчанию"
-            return installedApps.firstOrNull { it.packageName == pkg }?.label ?: pkg
+            if (pkg.isBlank()) return L10n.defaultAction
+            return installedApps.firstOrNull { it.key == pkg || it.packageName == pkg }?.label ?: pkg
         }
 
         var tapActionSubTv: TextView? = null
@@ -2066,12 +2396,12 @@ class OverlaySheetHost(
                 gravity = Gravity.CENTER_VERTICAL
             }
             topRow.addView(TextView(context).apply {
-                text = "действие по тапу"
+                text = L10n.tapAction
                 Ds.applyTitle(this, appearance, palette.sheetInk, 22f)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
             topRow.addView(TextView(context).apply {
-                text = "← назад"
+                text = L10n.back
                 Ds.applyLabel(this, appearance, palette.sheetInkSecondary)
                 minimumHeight = dp(Ds.TOUCH_MIN_DP)
                 gravity = Gravity.CENTER_VERTICAL
@@ -2083,7 +2413,7 @@ class OverlaySheetHost(
             })
             pickerOverlay.addView(topRow)
 
-            val searchBox = sheet.metroInput("поиск приложения...", "", palette, appearance)
+            val searchBox = sheet.metroInput(L10n.t("поиск приложения...", "search app..."), "", palette, appearance)
             pickerOverlay.addView(searchBox)
 
             val listScroll = ScrollView(context).apply {
@@ -2098,7 +2428,7 @@ class OverlaySheetHost(
                 listCol.removeAllViews()
                 val q = query.trim()
                 if (q.isEmpty()) {
-                    listCol.addView(sheet.metroRow(palette, appearance, "по умолчанию", "стандартное действие виджета") {
+                    listCol.addView(sheet.metroRow(palette, appearance, L10n.defaultAction, L10n.t("стандартное действие виджета", "default widget action")) {
                         selectedTapAppPackage = ""
                         tapActionSubTv?.text = tapAppDisplayLabel("")
                         closeInlineTapPicker()
@@ -2109,8 +2439,8 @@ class OverlaySheetHost(
                 }
                 filtered.forEach { app ->
                     listCol.addView(sheet.metroRow(palette, appearance, app.label) {
-                        selectedTapAppPackage = app.packageName
-                        tapActionSubTv?.text = tapAppDisplayLabel(app.packageName)
+                        selectedTapAppPackage = app.key
+                        tapActionSubTv?.text = tapAppDisplayLabel(app.key)
                         closeInlineTapPicker()
                     }.also { row ->
                         if (app.isWorkProfile) {
@@ -2136,7 +2466,7 @@ class OverlaySheetHost(
         val tapActionRow = sheet.metroRow(
             palette,
             appearance,
-            "действие по тапу",
+            L10n.tapAction,
             tapAppDisplayLabel(selectedTapAppPackage)
         ) { subTv ->
             tapActionSubTv = subTv
@@ -2146,14 +2476,14 @@ class OverlaySheetHost(
 
         val mediaSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         mediaSection.addView(
-            sheet.metroToggleRow(palette, appearance, "показывать обложку трека", selectedShowCover) { on ->
+            sheet.metroToggleRow(palette, appearance, L10n.t("показывать обложку трека", "show album cover"), selectedShowCover) { on ->
                 selectedShowCover = on
                 refreshPreview()
             }
         )
 
         val bodySection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val bodyLabel = sheet.metroSectionLabel("текст", palette, appearance)
+        val bodyLabel = sheet.metroSectionLabel(L10n.t("текст", "text"), palette, appearance)
         bodySection.addView(bodyLabel)
         bodySection.addView(bodyInput)
 
@@ -2161,19 +2491,24 @@ class OverlaySheetHost(
         val photoRow = sheet.metroRow(
             palette,
             appearance,
-            "выбрать фото из галереи",
-            if (selectedImagePath.isNotBlank()) File(selectedImagePath).name else "файл не выбран"
+            L10n.t("выбрать фото из галереи", "pick photo from gallery"),
+            if (selectedImagePath.isNotBlank()) File(selectedImagePath).name else L10n.t("файл не выбран", "no file selected")
         ) { subTv ->
             onPickPhoto { uri ->
-                val saved = store.importImage(uri, "widget")
-                if (saved != null) {
-                    selectedImagePath = saved
-                    subTv?.text = File(saved).name
-                    refreshPreview()
+                scope.launch(Dispatchers.Main) {
+                    val saved = withContext(Dispatchers.IO) { store.importImage(uri, "widget") }
+                    if (saved != null) {
+                        if (selectedImagePath.isNotBlank() && selectedImagePath != initialImagePath && selectedImagePath != saved) {
+                            runCatching { File(selectedImagePath).delete() }
+                        }
+                        selectedImagePath = saved
+                        subTv?.text = File(saved).name
+                        refreshPreview()
+                    }
                 }
             }
         }
-        photoSection.addView(sheet.metroSectionLabel("фотография", palette, appearance))
+        photoSection.addView(sheet.metroSectionLabel(L10n.t("фотография", "photo"), palette, appearance))
         photoSection.addView(photoRow)
         photoSection.addView(captionInput)
 
@@ -2181,11 +2516,11 @@ class OverlaySheetHost(
         val sysWidgetRow = sheet.metroRow(
             palette,
             appearance,
-            "выбрать системный виджет",
-            if (selectedAppWidgetId >= 0) "привязан (id #$selectedAppWidgetId)" else "любой виджет из приложений Android"
+            L10n.t("выбрать системный виджет", "pick system widget"),
+            if (selectedAppWidgetId >= 0) L10n.t("привязан (id #$selectedAppWidgetId)", "bound (id #$selectedAppWidgetId)") else L10n.t("любой виджет из приложений Android", "any Android app widget")
         ) { subTv ->
             onPickSystemWidget?.invoke { newId, label ->
-                if (selectedAppWidgetId >= 0 && selectedAppWidgetId != newId) {
+                if (selectedAppWidgetId >= 0 && selectedAppWidgetId != newId && selectedAppWidgetId != initialAppWidgetId) {
                     onDeleteSystemWidget?.invoke(selectedAppWidgetId)
                 }
                 selectedAppWidgetId = newId
@@ -2194,106 +2529,44 @@ class OverlaySheetHost(
                 refreshPreview()
             }
         }
-        sysWidgetSection.addView(sheet.metroSectionLabel("системный виджет Android", palette, appearance))
+        sysWidgetSection.addView(sheet.metroSectionLabel(L10n.t("системный виджет Android", "Android system widget"), palette, appearance))
         sysWidgetSection.addView(sysWidgetRow)
 
         val appGridSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val appGridRow = sheet.metroRow(
             palette,
             appearance,
-            "выбрать приложения для виджета",
-            if (selectedAppGridPkgs.isEmpty()) "по умолчанию: закреплённые" else "выбрано: ${selectedAppGridPkgs.size}"
+            L10n.t("выбрать приложения для виджета", "pick apps for widget"),
+            if (selectedAppGridPkgs.isEmpty()) L10n.t("по умолчанию: закреплённые", "default: pinned apps") else L10n.t("выбрано: ${selectedAppGridPkgs.size}", "selected: ${selectedAppGridPkgs.size}")
         ) { subTv ->
-            val pickerOverlay = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(palette.sheetBg)
-                isClickable = true
-                isFocusable = true
-                setPadding(dp(Ds.SPACE_LG), dp(8), dp(Ds.SPACE_LG), dp(16))
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            }
-            fun closeGridPicker(): Boolean {
-                studioRoot.removeView(pickerOverlay)
-                sheet.setTopBackInterceptor(null)
-                subTv?.text = if (selectedAppGridPkgs.isEmpty()) "по умолчанию: закреплённые" else "выбрано: ${selectedAppGridPkgs.size}"
+            closeInlineTapPicker()
+            val workingList = selectedAppGridPkgs.toMutableList()
+            showAppMultiPickerSheet(
+                store = store,
+                title = L10n.t("приложения виджета", "widget apps"),
+                allApps = installedApps,
+                selectedKeys = workingList
+            ) {
+                selectedAppGridPkgs.clear()
+                selectedAppGridPkgs.addAll(workingList)
+                subTv?.text = if (selectedAppGridPkgs.isEmpty()) L10n.t("по умолчанию: закреплённые", "default: pinned apps") else L10n.t("выбрано: ${selectedAppGridPkgs.size}", "selected: ${selectedAppGridPkgs.size}")
                 refreshPreview()
-                return true
             }
-            val topRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            topRow.addView(TextView(context).apply {
-                text = "приложения виджета"
-                Ds.applyTitle(this, appearance, palette.sheetInk, 22f)
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            topRow.addView(TextView(context).apply {
-                text = L10n.done
-                Ds.applyLabel(this, appearance, palette.accent)
-                minimumHeight = dp(Ds.TOUCH_MIN_DP)
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), 0, 0, 0)
-                setOnClickListener { Haptics.tick(it); closeGridPicker() }
-            })
-            pickerOverlay.addView(topRow)
-            val sBox = sheet.metroInput("поиск приложений...", "", palette, appearance)
-            pickerOverlay.addView(sBox)
-            val lScroll = ScrollView(context).apply {
-                isVerticalScrollBarEnabled = false
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            }
-            val lCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-            lScroll.addView(lCol)
-            pickerOverlay.addView(lScroll)
-
-            fun renderGridApps(q: String) {
-                lCol.removeAllViews()
-                val trim = q.trim()
-                val filtered = if (trim.isEmpty()) {
-                    installedApps.sortedByDescending { it.key in selectedAppGridPkgs || it.packageName in selectedAppGridPkgs }
-                } else {
-                    installedApps.filter { SmartSearch.matchesApp(it.label, trim) }
-                }
-                filtered.forEach { app ->
-                    val chosen = app.key in selectedAppGridPkgs || (app.userSerial == 0L && app.packageName in selectedAppGridPkgs)
-                    val rawLbl = if (chosen) "✓  ${app.label}" else app.label
-                    lCol.addView(sheet.metroRow(palette, appearance, rawLbl) {
-                        if (chosen) {
-                            selectedAppGridPkgs.remove(app.key)
-                            if (app.userSerial == 0L) selectedAppGridPkgs.remove(app.packageName)
-                        } else {
-                            selectedAppGridPkgs.add(app.key)
-                        }
-                        renderGridApps(sBox.text.toString())
-                    }.also { row ->
-                        if (app.isWorkProfile) {
-                            (row.getChildAt(0) as? TextView)?.text = Ds.withWorkBadge(context, rawLbl, palette.sheetInk)
-                        }
-                    })
-                }
-            }
-            renderGridApps("")
-            sBox.addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { renderGridApps(s?.toString() ?: "") }
-                override fun afterTextChanged(s: Editable?) {}
-            })
-            studioRoot.addView(pickerOverlay)
-            sheet.setTopBackInterceptor { closeGridPicker() }
         }
-        appGridSection.addView(sheet.metroSectionLabel("список приложений", palette, appearance))
+        appGridSection.addView(sheet.metroSectionLabel(L10n.t("иконка папки", "folder icon", "icono de carpeta", "ordner-symbol", "icône du dossier", "文件夹图标"), palette, appearance))
+        appGridSection.addView(buildFolderIconPicker(selectedFolderIcon, palette, appearance) { nextIcon ->
+            selectedFolderIcon = nextIcon
+            refreshPreview()
+        })
+        appGridSection.addView(sheet.metroSectionLabel(L10n.t("список приложений", "apps list", "lista de apps", "app-liste", "liste d'apps", "应用列表"), palette, appearance))
         appGridSection.addView(appGridRow)
         val gridColOpts = listOf(1, 2, 3)
-        appGridSection.addView(sheet.metroSectionLabel("колонки в папке", palette, appearance))
+        appGridSection.addView(sheet.metroSectionLabel(L10n.t("колонки в папке", "folder columns"), palette, appearance))
         appGridSection.addView(
             sheet.metroOptionStrip(
                 palette,
                 appearance,
-                listOf("1 кол.", "2 кол.", "3 кол."),
+                listOf(L10n.t("1 кол.", "1 col"), L10n.t("2 кол.", "2 col"), L10n.t("3 кол.", "3 col")),
                 gridColOpts.indexOf(selectedFolderCols).coerceAtLeast(0)
             ) { idx ->
                 selectedFolderCols = gridColOpts[idx]
@@ -2301,7 +2574,7 @@ class OverlaySheetHost(
             }
         )
         val previewModes = FolderPreviewMode.entries
-        appGridSection.addView(sheet.metroSectionLabel("вид карточки папки", palette, appearance))
+        appGridSection.addView(sheet.metroSectionLabel(L10n.t("вид карточки папки", "folder card mode"), palette, appearance))
         appGridSection.addView(
             sheet.metroOptionStrip(
                 palette,
@@ -2314,7 +2587,7 @@ class OverlaySheetHost(
             }
         )
         appGridSection.addView(
-            sheet.metroToggleRow(palette, appearance, "разворачивать по тапу", selectedFolderExpandable) { on ->
+            sheet.metroToggleRow(palette, appearance, L10n.t("разворачивать по тапу", "expand on tap"), selectedFolderExpandable) { on ->
                 selectedFolderExpandable = on
                 refreshPreview()
             }
@@ -2323,7 +2596,7 @@ class OverlaySheetHost(
         // Battery fill side selector (LEFT / RIGHT / TOP / BOTTOM)
         val batterySection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val batterySides = BatteryFillSide.entries
-        batterySection.addView(sheet.metroSectionLabel("сторона шкалы батареи", palette, appearance))
+        batterySection.addView(sheet.metroSectionLabel(L10n.t("сторона шкалы батареи", "battery fill side"), palette, appearance))
         batterySection.addView(
             sheet.metroOptionStrip(
                 palette,
@@ -2338,19 +2611,19 @@ class OverlaySheetHost(
 
         // Weather city search & optional coarse geolocation (Open-Meteo)
         val weatherSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        weatherSection.addView(sheet.metroSectionLabel("погода (Open-Meteo)", palette, appearance))
-        val weatherCityInput = sheet.metroInput("введи город (например: Москва)", selectedWeatherCity, palette, appearance)
+        weatherSection.addView(sheet.metroSectionLabel(L10n.t("погода (Open-Meteo)", "weather (Open-Meteo)"), palette, appearance))
+        val weatherCityInput = sheet.metroInput(L10n.t("введи город (например: Москва)", "enter city (e.g. London)"), selectedWeatherCity, palette, appearance)
         val weatherSearchResults = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val weatherSearchBtn = sheet.metroButton("найти город", palette, appearance, primary = false) {
+        val weatherSearchBtn = sheet.metroButton(L10n.t("найти город", "find city"), palette, appearance, primary = false) {
             val q = weatherCityInput.text.toString().trim()
             val repo = weatherRepo
             if (q.length < 2 || repo == null) {
-                Toast.makeText(context, "введи минимум 2 буквы города", Toast.LENGTH_SHORT).show()
+                MetroNotice.show(L10n.t("введи минимум 2 буквы города", "enter at least 2 characters"))
                 return@metroButton
             }
             weatherSearchResults.removeAllViews()
             weatherSearchResults.addView(TextView(context).apply {
-                text = "ищу город..."
+                text = L10n.t("ищу город...", "searching city...")
                 Ds.applyBody(this, appearance, palette.sheetInkMuted, 13f)
                 setPadding(0, dp(4), 0, dp(6))
             })
@@ -2359,7 +2632,7 @@ class OverlaySheetHost(
                     weatherSearchResults.removeAllViews()
                     if (cities.isEmpty()) {
                         weatherSearchResults.addView(TextView(context).apply {
-                            text = "ничего не найдено"
+                            text = L10n.t("ничего не найдено", "nothing found")
                             Ds.applyBody(this, appearance, palette.sheetInkMuted, 13f)
                         })
                     } else {
@@ -2377,7 +2650,7 @@ class OverlaySheetHost(
                     }
                 }.onFailure {
                     weatherSearchResults.removeAllViews()
-                    Toast.makeText(context, L10n.aiNoNetwork, Toast.LENGTH_SHORT).show()
+                    MetroNotice.show(L10n.aiNoNetwork)
                 }
             }
         }
@@ -2389,12 +2662,22 @@ class OverlaySheetHost(
             ).apply { bottomMargin = dp(8) }
         })
         weatherSection.addView(weatherSearchResults)
+        var setGeoToggleVisual: ((Boolean) -> Unit)? = null
         weatherSection.addView(
-            sheet.metroToggleRow(palette, appearance, "определять по геолокации", selectedWeatherUseLoc) { on ->
+            sheet.metroToggleRow(
+                palette,
+                appearance,
+                L10n.t("определять по геолокации", "use device location"),
+                selectedWeatherUseLoc,
+                onControllerReady = { setGeoToggleVisual = it }
+            ) { on ->
                 if (on && onRequestLocation != null) {
                     onRequestLocation { granted ->
                         selectedWeatherUseLoc = granted
-                        if (!granted) Toast.makeText(context, "нет доступа к геолокации", Toast.LENGTH_SHORT).show()
+                        if (!granted) {
+                            setGeoToggleVisual?.invoke(false)
+                            MetroNotice.show(L10n.t("нет доступа к геолокации", "location access denied"))
+                        }
                         refreshPreview()
                     }
                 } else {
@@ -2405,8 +2688,8 @@ class OverlaySheetHost(
         )
 
         val codeSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val aiPromptInput = sheet.metroInput("опиши новый виджет с нуля (в стиле Apertura)", "", palette, appearance)
-        val refineInput = sheet.metroInput("изменить текущий виджет (например: убери текст / увеличь кнопку)", "", palette, appearance)
+        val aiPromptInput = sheet.metroInput(L10n.t("опиши новый виджет с нуля (в стиле Apertura)", "describe a new widget from scratch (Apertura style)"), "", palette, appearance)
+        val refineInput = sheet.metroInput(L10n.t("изменить текущий виджет (например: убери текст / увеличь кнопку)", "refine current widget (e.g. remove text / enlarge button)"), "", palette, appearance)
 
         val genAiBtn = sheet.metroButton(L10n.generateFromScratch, palette, appearance, primary = false) {}
         val refineAiBtn = sheet.metroButton(L10n.refineWithAi, palette, appearance, primary = false) {}
@@ -2439,7 +2722,7 @@ class OverlaySheetHost(
         genAiBtn.setOnClickListener {
             val prompt = aiPromptInput.text.toString().trim()
             if (prompt.isEmpty()) {
-                Toast.makeText(context, "опиши идею виджета", Toast.LENGTH_SHORT).show()
+                MetroNotice.show(L10n.t("опиши идею виджета", "describe your widget idea"))
                 return@setOnClickListener
             }
             Haptics.tick(it)
@@ -2466,12 +2749,12 @@ class OverlaySheetHost(
                     refineAiBtn.visibility = View.VISIBLE
                     Haptics.confirm(studioRoot)
                     showAiStatus(L10n.aiWidgetReady)
-                    Toast.makeText(context, L10n.aiWidgetReady, Toast.LENGTH_SHORT).show()
+                    MetroNotice.show(L10n.aiWidgetReady)
                     refreshPreview()
                 }.onFailure { err ->
                     val msg = err.message ?: L10n.aiNoNetwork
                     showAiStatus(msg, isError = true)
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    MetroNotice.show(msg, longDuration = true)
                 }
             }
         }
@@ -2501,12 +2784,12 @@ class OverlaySheetHost(
                     codeInput.setText(html)
                     Haptics.confirm(studioRoot)
                     showAiStatus(L10n.aiWidgetRefined)
-                    Toast.makeText(context, L10n.aiWidgetRefined, Toast.LENGTH_SHORT).show()
+                    MetroNotice.show(L10n.aiWidgetRefined)
                     refreshPreview()
                 }.onFailure { err ->
                     val msg = err.message ?: L10n.aiNoNetwork
                     showAiStatus(msg, isError = true)
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    MetroNotice.show(msg, longDuration = true)
                 }
             }
         }
@@ -2534,9 +2817,10 @@ class OverlaySheetHost(
                 ).apply { topMargin = dp(8); bottomMargin = dp(6) }
             }
         )
-        codeSection.addView(sheet.metroSectionLabel("шаблоны", palette, appearance))
+        codeSection.addView(sheet.metroSectionLabel(L10n.t("шаблоны", "templates"), palette, appearance))
+        val matchedTplIdx = WidgetTemplates.ALL.indexOfFirst { it.second.trim() == codeInput.text.toString().trim() }
         codeSection.addView(
-            sheet.metroOptionStrip(palette, appearance, WidgetTemplates.ALL.map { it.first.lowercase() }, 0) { idx ->
+            sheet.metroOptionStrip(palette, appearance, WidgetTemplates.ALL.map { it.first.lowercase() }, matchedTplIdx) { idx ->
                 val (tplName, tplHtml) = WidgetTemplates.ALL[idx]
                 codeInput.setText(tplHtml)
                 if (titleInput.text.isNullOrBlank()) titleInput.setText(tplName)
@@ -2545,7 +2829,7 @@ class OverlaySheetHost(
                 refreshPreview()
             }
         )
-        codeSection.addView(sheet.metroSectionLabel("генерация и доработка AI", palette, appearance))
+        codeSection.addView(sheet.metroSectionLabel(L10n.t("генерация и доработка AI", "AI generation & editing"), palette, appearance))
         codeSection.addView(refineInput)
         codeSection.addView(refineAiBtn.apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -2560,7 +2844,7 @@ class OverlaySheetHost(
                 dp(Ds.TOUCH_MIN_DP)
             ).apply { bottomMargin = dp(10) }
         })
-        codeSection.addView(sheet.metroSectionLabel("код (html/css/js)", palette, appearance))
+        codeSection.addView(sheet.metroSectionLabel(L10n.t("код (html/css/js)", "code (html/css/js)"), palette, appearance))
 
         val htmlFileRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2570,18 +2854,20 @@ class OverlaySheetHost(
             ).apply { bottomMargin = dp(10) }
         }
         htmlFileRow.addView(
-            sheet.metroButton("импорт .html", palette, appearance, primary = false) {
+            sheet.metroButton(L10n.t("импорт .html", "import .html"), palette, appearance, primary = false) {
                 onPickTextFile { uri ->
-                    val text = store.readTextFromUri(uri)
-                    if (text != null && text.isNotBlank()) {
-                        codeInput.setText(text)
-                        if (titleInput.text.isNullOrBlank()) titleInput.setText("HTML-виджет")
-                        refineInput.visibility = View.VISIBLE
-                        refineAiBtn.visibility = View.VISIBLE
-                        refreshPreview()
-                        Toast.makeText(context, "файл загружен", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(context, "не удалось прочитать .html", Toast.LENGTH_SHORT).show()
+                    scope.launch(Dispatchers.Main) {
+                        val text = withContext(Dispatchers.IO) { store.readTextFromUri(uri) }
+                        if (text != null && text.isNotBlank()) {
+                            codeInput.setText(text)
+                            if (titleInput.text.isNullOrBlank()) titleInput.setText("HTML-виджет")
+                            refineInput.visibility = View.VISIBLE
+                            refineAiBtn.visibility = View.VISIBLE
+                            refreshPreview()
+                            MetroNotice.show(L10n.t("файл загружен", "file loaded"))
+                        } else {
+                            MetroNotice.show(L10n.t("не удалось прочитать .html", "failed to read .html"))
+                        }
                     }
                 }
             }.apply {
@@ -2589,7 +2875,7 @@ class OverlaySheetHost(
             }
         )
         htmlFileRow.addView(
-            sheet.metroButton("экспорт .html", palette, appearance, primary = false) {
+            sheet.metroButton(L10n.t("экспорт .html", "export .html"), palette, appearance, primary = false) {
                 val safeName = titleInput.text.toString().trim()
                     .replace(Regex("[^a-zA-Z0-9а-яА-Я_-]+"), "_")
                     .ifBlank { "widget" } + ".html"
@@ -2602,9 +2888,9 @@ class OverlaySheetHost(
         codeSection.addView(codeInput)
 
         val nativeAiSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val nativeAiInput = sheet.metroInput("изменить этот виджет через AI (переведёт в HTML)", "", palette, appearance)
-        val nativeAiBtn = sheet.metroButton("изменить через AI", palette, appearance, primary = false) {}
-        nativeAiSection.addView(sheet.metroSectionLabel("доработка через AI", palette, appearance))
+        val nativeAiInput = sheet.metroInput(L10n.t("изменить этот виджет через AI (переведёт в HTML)", "edit this widget with AI (converts to HTML)"), "", palette, appearance)
+        val nativeAiBtn = sheet.metroButton(L10n.refineWithAi, palette, appearance, primary = false) {}
+        nativeAiSection.addView(sheet.metroSectionLabel(L10n.t("доработка через AI", "refine with AI"), palette, appearance))
         nativeAiSection.addView(nativeAiInput)
         nativeAiSection.addView(nativeAiBtn.apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -2625,7 +2911,7 @@ class OverlaySheetHost(
             batterySection.visibility = if (selectedKind == WidgetKind.BATTERY) View.VISIBLE else View.GONE
             weatherSection.visibility = if (selectedKind == WidgetKind.WEATHER) View.VISIBLE else View.GONE
             bodySection.visibility = if (showBody) View.VISIBLE else View.GONE
-            bodyLabel.text = if (selectedKind == WidgetKind.TIMER) "МИНУТЫ" else "ТЕКСТ ЗАМЕТКИ"
+            bodyLabel.text = if (selectedKind == WidgetKind.TIMER) L10n.t("МИНУТЫ", "MINUTES") else L10n.t("ТЕКСТ ЗАМЕТКИ", "NOTE TEXT")
             photoSection.visibility = if (selectedKind == WidgetKind.PHOTO) View.VISIBLE else View.GONE
             sysWidgetSection.visibility = if (selectedKind == WidgetKind.SYSTEM_WIDGET) View.VISIBLE else View.GONE
             appGridSection.visibility = if (selectedKind == WidgetKind.APP_GRID) View.VISIBLE else View.GONE
@@ -2634,11 +2920,13 @@ class OverlaySheetHost(
         }
 
         val kinds = WidgetKind.entries
+        var selectKindStrip: ((Int) -> Unit)? = null
         val kindSeg = sheet.metroOptionStrip(
             palette,
             appearance,
             kinds.map { L10n.kindLabel(it) },
-            kinds.indexOf(selectedKind)
+            kinds.indexOf(selectedKind),
+            onControllerReady = { selectKindStrip = it }
         ) { idx ->
             selectedKind = kinds[idx]
             syncKindVisibility()
@@ -2647,12 +2935,12 @@ class OverlaySheetHost(
         nativeAiBtn.setOnClickListener {
             val tweak = nativeAiInput.text.toString().trim()
             if (tweak.isEmpty()) {
-                Toast.makeText(context, "опиши что изменить через AI", Toast.LENGTH_SHORT).show()
+                MetroNotice.show(L10n.t("опиши что изменить через AI", "describe what to change with AI"))
                 return@setOnClickListener
             }
             Haptics.tick(it)
             nativeAiInput.setText("")
-            nativeAiBtn.text = "генерирую..."
+            nativeAiBtn.text = L10n.t("генерирую...", "generating...")
             nativeAiBtn.isEnabled = false
             val baseContext = "Исходный виджет: тип ${selectedKind.label}, название «${titleInput.text.toString().trim().ifBlank { selectedKind.label }}»" +
                 bodyInput.text.toString().trim().takeIf { b -> b.isNotBlank() }?.let { b -> ", текст/значение: $b" }.orEmpty() +
@@ -2667,34 +2955,35 @@ class OverlaySheetHost(
                     installedApps = installedApps
                 )
                 if (studioClosed) return@launch
-                nativeAiBtn.text = "изменить через AI"
+                nativeAiBtn.text = L10n.refineWithAi
                 nativeAiBtn.isEnabled = true
                 res.onSuccess { html ->
                     selectedKind = WidgetKind.HTML_CUSTOM
+                    selectKindStrip?.invoke(kinds.indexOf(WidgetKind.HTML_CUSTOM))
                     codeInput.setText(html)
                     refineInput.visibility = View.VISIBLE
                     refineAiBtn.visibility = View.VISIBLE
                     Haptics.confirm(studioRoot)
                     showAiStatus(L10n.aiWidgetReady)
-                    Toast.makeText(context, L10n.aiWidgetReady, Toast.LENGTH_SHORT).show()
+                    MetroNotice.show(L10n.aiWidgetReady)
                     syncKindVisibility()
                 }.onFailure { err ->
                     val msg = err.message ?: L10n.aiNoNetwork
                     showAiStatus(msg, isError = true)
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    MetroNotice.show(msg, longDuration = true)
                 }
             }
         }
 
-        box.addView(sheet.metroSectionLabel("превью", palette, appearance))
+        box.addView(sheet.metroSectionLabel(L10n.t("превью", "preview"), palette, appearance))
         box.addView(previewFrame)
         box.addView(aiStatusBanner)
-        box.addView(sheet.metroSectionLabel("название", palette, appearance))
+        box.addView(sheet.metroSectionLabel(L10n.t("название", "title"), palette, appearance))
         box.addView(titleInput)
-        box.addView(sheet.metroSectionLabel("размещение", palette, appearance))
+        box.addView(sheet.metroSectionLabel(L10n.t("размещение", "placement"), palette, appearance))
         box.addView(placementSeg)
         box.addView(spanSection)
-        box.addView(sheet.metroSectionLabel("тип", palette, appearance))
+        box.addView(sheet.metroSectionLabel(L10n.t("тип", "type"), palette, appearance))
         box.addView(kindSeg)
         box.addView(layoutSection)
         box.addView(tapActionSection)
@@ -2710,14 +2999,25 @@ class OverlaySheetHost(
 
         syncKindVisibility()
 
-        fun cleanupStudio() {
+        fun cleanupStudio(discardUnsaved: Boolean = false) {
             studioClosed = true
             activeAiJob?.cancel()
+            previewDebounceJob?.cancel()
             renderer.destroyWebViews(previewFrame)
+            if (discardUnsaved && !studioCommitted) {
+                if (selectedAppWidgetId >= 0 && selectedAppWidgetId != initialAppWidgetId) {
+                    onDeleteSystemWidget?.invoke(selectedAppWidgetId)
+                    selectedAppWidgetId = -1
+                }
+                if (selectedImagePath.isNotBlank() && selectedImagePath != initialImagePath) {
+                    runCatching { File(selectedImagePath).delete() }
+                    selectedImagePath = ""
+                }
+            }
         }
         previewFrame.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {}
-            override fun onViewDetachedFromWindow(v: View) { cleanupStudio() }
+            override fun onViewDetachedFromWindow(v: View) { cleanupStudio(discardUnsaved = !studioCommitted) }
         })
 
         var armedDelete = false
@@ -2726,12 +3026,19 @@ class OverlaySheetHost(
                 add(L10n.delete to {
                     if (!armedDelete) {
                         armedDelete = true
-                        Toast.makeText(context, "нажми ещё раз для подтверждения", Toast.LENGTH_SHORT).show()
+                        MetroNotice.show(L10n.pressAgainConfirm)
                         scroll.postDelayed({ armedDelete = false }, 3000L)
                     } else {
+                        studioCommitted = true
                         cleanupStudio()
                         if (existing.appWidgetId >= 0) {
                             onDeleteSystemWidget?.invoke(existing.appWidgetId)
+                        }
+                        if (selectedAppWidgetId >= 0 && selectedAppWidgetId != existing.appWidgetId) {
+                            onDeleteSystemWidget?.invoke(selectedAppWidgetId)
+                        }
+                        if (selectedImagePath.isNotBlank() && selectedImagePath != initialImagePath) {
+                            runCatching { File(selectedImagePath).delete() }
                         }
                         store.deleteWidget(existing.id)
                         onSaved()
@@ -2740,20 +3047,35 @@ class OverlaySheetHost(
                     Unit
                 })
                 add(L10n.duplicate to {
-                    cleanupStudio()
+                    studioCommitted = true
                     val draft = buildDraftItem()
-                    val copy = draft.copy(
-                        id = java.util.UUID.randomUUID().toString().take(8),
-                        title = "${draft.title} (копия)"
-                    )
-                    store.upsertWidget(copy)
-                    onSaved()
-                    sheet.popOrDismiss()
+                    cleanupStudio()
+                    scope.launch(Dispatchers.Main) {
+                        val copiedImage = if (draft.kind == WidgetKind.PHOTO && draft.imagePath.isNotBlank()) {
+                            withContext(Dispatchers.IO) { store.duplicateImageFile(draft.imagePath, "widget") } ?: ""
+                        } else ""
+                        val copy = draft.copy(
+                            id = java.util.UUID.randomUUID().toString().take(8),
+                            title = "${draft.title} (${L10n.copySuffix})",
+                            appWidgetId = if (draft.kind == WidgetKind.SYSTEM_WIDGET) -1 else draft.appWidgetId,
+                            imagePath = copiedImage
+                        )
+                        store.upsertWidget(copy)
+                        onSaved()
+                        sheet.popOrDismiss()
+                    }
                 })
             }
             add(L10n.save to {
-                cleanupStudio()
+                studioCommitted = true
                 val item = buildDraftItem()
+                cleanupStudio()
+                if (initialAppWidgetId >= 0 && (item.kind != WidgetKind.SYSTEM_WIDGET || item.appWidgetId != initialAppWidgetId)) {
+                    onDeleteSystemWidget?.invoke(initialAppWidgetId)
+                }
+                if (item.kind != WidgetKind.PHOTO && selectedImagePath.isNotBlank() && selectedImagePath != initialImagePath) {
+                    runCatching { File(selectedImagePath).delete() }
+                }
                 store.upsertWidget(item)
                 onSaved()
                 sheet.popOrDismiss()
@@ -2768,7 +3090,7 @@ class OverlaySheetHost(
             bodyView = studioRoot,
             footerActions = actions,
             push = push,
-            onCancel = { cleanupStudio() }
+            onCancel = { cleanupStudio(discardUnsaved = true) }
         )
     }
 
@@ -2784,24 +3106,288 @@ class OverlaySheetHost(
         val input = sheet.metroInput(title, defaultValue, palette, appearance, multiline = true)
         box.addView(input)
 
+        var delivered = false
+        fun deliver(res: String?) {
+            if (delivered) return
+            delivered = true
+            onResult(res)
+        }
+
         sheet.presentPanel(
-            kicker = "ВИДЖЕТ",
+            kicker = L10n.t("ВИДЖЕТ", "WIDGET", "WIDGET", "WIDGET", "WIDGET", "小部件"),
             title = title,
             palette = palette,
             appearance = appearance,
             content = box,
             footerActions = listOf(
-                "отмена" to {
-                    dismiss()
-                    onResult(null)
+                L10n.cancel to {
+                    sheet.dismiss(triggerCancel = false)
+                    deliver(null)
                 },
-                "готово" to {
+                L10n.done to {
                     val value = input.text.toString()
-                    dismiss()
-                    onResult(value)
+                    sheet.dismiss(triggerCancel = false)
+                    deliver(value)
                 }
             ),
-            onCancel = { onResult(null) }
+            onCancel = { deliver(null) }
+        )
+    }
+
+    private fun buildFolderIconPicker(
+        initialIcon: String,
+        palette: ResolvedPalette,
+        appearance: dev.qualbyy.drdlauncher.data.AppearanceConfig,
+        onSelected: (String) -> Unit
+    ): View {
+        var current = initialIcon
+        val wrap = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val activeLabel = TextView(context).apply {
+            text = FolderIconLibrary.resolve(current).displayLabel()
+            Ds.applyMicro(this, appearance, palette.sheetInkMuted)
+            setPadding(0, 0, 0, dp(6))
+        }
+        wrap.addView(activeLabel)
+
+        val hScroll = android.widget.HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        val grid = GridLayout(context).apply {
+            rowCount = 2
+            orientation = GridLayout.VERTICAL
+        }
+        val cells = mutableListOf<Pair<FolderIconLibrary.Preset, FrameLayout>>()
+
+        fun styleCells() {
+            cells.forEach { (preset, cell) ->
+                val active = preset.id == current
+                cell.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 0f
+                    setColor(if (active) palette.accent else if (palette.isLightBackdrop) 0x0C000000 else 0x10FFFFFF)
+                    setStroke(1, if (active) palette.accent else palette.sheetHairline)
+                }
+                val fg = if (active) Ds.contrastInkFor(palette.accent) else palette.sheetInk
+                val child = cell.getChildAt(0)
+                if (child is android.widget.ImageView) {
+                    child.setImageDrawable(FolderIconLibrary.createDrawable(context, preset.id, fg, 20))
+                } else if (child is TextView) {
+                    child.setTextColor(fg)
+                }
+            }
+            activeLabel.text = FolderIconLibrary.resolve(current).displayLabel()
+        }
+
+        val cellSize = dp(44)
+        val gap = dp(4)
+        FolderIconLibrary.Preset.entries.forEach { preset ->
+            val cell = FrameLayout(context).apply {
+                layoutParams = GridLayout.LayoutParams().apply {
+                    width = cellSize
+                    height = cellSize
+                    setMargins(0, 0, gap, gap)
+                }
+                if (preset == FolderIconLibrary.Preset.NONE) {
+                    addView(TextView(context).apply {
+                        text = "—"
+                        Ds.applyLabel(this, appearance, palette.sheetInk, 14f)
+                        gravity = Gravity.CENTER
+                    }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                } else {
+                    addView(android.widget.ImageView(context).apply {
+                        scaleType = android.widget.ImageView.ScaleType.CENTER
+                        setImageDrawable(FolderIconLibrary.createDrawable(context, preset.id, palette.sheetInk, 20))
+                    }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                }
+                setOnClickListener {
+                    Haptics.tick(it)
+                    current = preset.id
+                    styleCells()
+                    onSelected(preset.id)
+                }
+            }
+            cells.add(preset to cell)
+            grid.addView(cell)
+        }
+        styleCells()
+        hScroll.addView(grid)
+        wrap.addView(hScroll)
+        return wrap
+    }
+
+    /** Visual 1x1..4x4 widget size selector with live proportional preview. */
+    fun showWidgetSizePickerSheet(
+        store: LauncherStore,
+        renderer: WidgetRenderer,
+        item: WidgetItem,
+        onDismiss: () -> Unit = {},
+        onApply: (cols: Int, rows: Int) -> Unit
+    ) {
+        val appearance = store.getAppearance()
+        val palette = WallpaperThemeEngine.resolvePalette(context, store.getWallpaperConfig(), appearance)
+        var selCols = item.effectiveCols.coerceIn(1, 4)
+        var selRows = item.effectiveRows.coerceIn(1, 4)
+
+        val content = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+        // Proportional live preview stage (4x4 conceptual grid)
+        val previewStage = FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(if (palette.isLightBackdrop) 0x0A000000 else 0x10FFFFFF)
+                setStroke(1, palette.sheetHairline)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(176)
+            ).apply { bottomMargin = dp(12) }
+        }
+
+        val sizeReadout = TextView(context).apply {
+            Ds.applyMicro(this, appearance, palette.accent)
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        fun updatePreview() {
+            sizeReadout.text = "$selCols × $selRows"
+            renderer.destroyWebViews(previewStage)
+            previewStage.removeAllViews()
+            val stageW = previewStage.width.takeIf { it > 0 } ?: dp(280)
+            val stageH = previewStage.height.takeIf { it > 0 } ?: dp(176)
+            val pad = dp(10)
+            val availW = (stageW - pad * 2).coerceAtLeast(dp(64))
+            val availH = (stageH - pad * 2).coerceAtLeast(dp(48))
+            val tileW = (availW * (selCols / 4f)).toInt().coerceAtLeast(dp(48))
+            val tileH = (availH * (selRows / 4f)).toInt().coerceAtLeast(dp(36))
+
+            val draft = item.copy(
+                spanCols = selCols,
+                spanRows = selRows,
+                span = WidgetSpan.fromDimensions(selCols, selRows)
+            )
+            val previewFrame = FrameLayout(context).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(1).coerceAtLeast(2), palette.accent)
+                }
+                addView(
+                    renderer.buildView(draft, isPreview = true),
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+            previewStage.addView(
+                previewFrame,
+                FrameLayout.LayoutParams(tileW, tileH, Gravity.CENTER)
+            )
+        }
+
+        // Interactive 4x4 grid matrix
+        val matrix = GridLayout(context).apply {
+            columnCount = 4
+            rowCount = 4
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
+        val cellViews = Array(4) { arrayOfNulls<TextView>(4) }
+
+        fun styleMatrix() {
+            for (r in 0 until 4) {
+                for (c in 0 until 4) {
+                    val tv = cellViews[r][c] ?: continue
+                    val inside = (c + 1) <= selCols && (r + 1) <= selRows
+                    val isCorner = (c + 1) == selCols && (r + 1) == selRows
+                    tv.background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = 0f
+                        setColor(
+                            when {
+                                isCorner -> palette.accent
+                                inside -> (0x55 shl 24) or (palette.accent and 0x00FFFFFF)
+                                else -> if (palette.isLightBackdrop) 0x0C000000 else 0x10FFFFFF
+                            }
+                        )
+                        setStroke(1, if (inside) palette.accent else palette.sheetHairline)
+                    }
+                    tv.setTextColor(
+                        if (isCorner) Ds.contrastInkFor(palette.accent)
+                        else if (inside) palette.sheetInk
+                        else palette.sheetInkMuted
+                    )
+                }
+            }
+        }
+
+        val cellGap = dp(4)
+        for (r in 0 until 4) {
+            for (c in 0 until 4) {
+                val tv = TextView(context).apply {
+                    text = "${c + 1}×${r + 1}"
+                    Ds.applyMicro(this, appearance, palette.sheetInkMuted)
+                    textSize = 11f
+                    gravity = Gravity.CENTER
+                    minimumHeight = dp(44)
+                    setOnClickListener {
+                        Haptics.tick(it)
+                        selCols = c + 1
+                        selRows = r + 1
+                        styleMatrix()
+                        updatePreview()
+                    }
+                }
+                cellViews[r][c] = tv
+                val lp = GridLayout.LayoutParams(
+                    GridLayout.spec(r),
+                    GridLayout.spec(c, 1f)
+                ).apply {
+                    width = 0
+                    height = dp(44)
+                    setMargins(cellGap / 2, cellGap / 2, cellGap / 2, cellGap / 2)
+                }
+                matrix.addView(tv, lp)
+            }
+        }
+
+        content.addView(previewStage)
+        content.addView(sizeReadout)
+        content.addView(matrix)
+        styleMatrix()
+        previewStage.post { updatePreview() }
+
+        sheet.presentPanel(
+            kicker = L10n.t("РАЗМЕР ВИДЖЕТА", "WIDGET SIZE", "TAMAÑO DEL WIDGET", "WIDGET-GRÖSSE", "TAILLE DU WIDGET", "小部件尺寸"),
+            title = item.title.ifBlank { L10n.kindLabel(item.kind) },
+            palette = palette,
+            appearance = appearance,
+            content = content,
+            footerActions = listOf(
+                L10n.cancel to {
+                    renderer.destroyWebViews(previewStage)
+                    sheet.popOrDismiss()
+                    onDismiss()
+                },
+                L10n.t("применить", "apply", "aplicar", "anwenden", "appliquer", "应用") to {
+                    renderer.destroyWebViews(previewStage)
+                    sheet.popOrDismiss()
+                    onApply(selCols, selRows)
+                }
+            ),
+            onCancel = {
+                renderer.destroyWebViews(previewStage)
+                onDismiss()
+            }
         )
     }
 }

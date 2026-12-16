@@ -1,6 +1,7 @@
 package dev.qualbyy.drdlauncher.widget
 
 import android.content.Context
+import android.content.Intent
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -83,8 +84,18 @@ html, body {
         val appCtx = context.applicationContext
         return object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val host = request?.url?.host ?: return true
-                return host != VIRTUAL_HOST
+                val uri = request?.url ?: return true
+                if (uri.host == VIRTUAL_HOST) return false
+                val scheme = uri.scheme?.lowercase() ?: return true
+                if (scheme in setOf("http", "https", "mailto", "tel")) {
+                    runCatching {
+                        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        appCtx.startActivity(intent)
+                    }
+                }
+                return true
             }
 
             override fun shouldInterceptRequest(
@@ -108,7 +119,7 @@ html, body {
                     }
                     WebResourceResponse(
                         "font/ttf",
-                        "binary",
+                        null,
                         200,
                         "OK",
                         mapOf("Access-Control-Allow-Origin" to "*"),

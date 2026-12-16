@@ -137,8 +137,10 @@ class AppRepository(private val context: Context) {
         }
         val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return false
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
-        return true
+        return runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
     }
 
     fun launchAppKey(rawKey: String, shortcuts: List<PinnedShortcutEntry> = emptyList()): Boolean {
@@ -274,7 +276,7 @@ class AiClient {
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val base = config.baseUrl.trim().trimEnd('/')
-            require(base.isNotEmpty()) { "Не указан Base URL API" }
+            require(base.isNotEmpty()) { L10n.t("Не указан Base URL API", "API Base URL is empty") }
             val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
 
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
@@ -317,12 +319,7 @@ class AiClient {
                 }
 
                 val json = JSONObject(body)
-                val choices = json.optJSONArray("choices")
-                val content = choices?.optJSONObject(0)
-                    ?.optJSONObject("message")
-                    ?.optString("content", "")
-                    ?.trim()
-                    .orEmpty()
+                val content = extractChatContent(json)
                 if (content.isEmpty()) error(L10n.aiEmptyResponse)
                 content
             } finally {
@@ -347,27 +344,38 @@ class AiClient {
     suspend fun fetchModels(config: AiConfig): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
             val base = config.baseUrl.trim().trimEnd('/').removeSuffix("/chat/completions")
-            require(base.isNotEmpty()) { "Не указан Base URL API" }
-            val endpoint = if (base.endsWith("/models")) base else "$base/models"
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 12_000
-                readTimeout = 20_000
-                if (config.apiKey.isNotBlank()) {
-                    setRequestProperty("Authorization", "Bearer ${config.apiKey}")
+            require(base.isNotEmpty()) { L10n.t("Не указан Base URL API", "API Base URL is empty") }
+            val primaryUrl = if (base.endsWith("/models")) base else "$base/models"
+            val ollamaFallback = "${base.removeSuffix("/v1").removeSuffix("/api")}/api/tags"
+            val candidates = if (primaryUrl == ollamaFallback) listOf(primaryUrl) else listOf(primaryUrl, ollamaFallback)
+
+            var lastErr: Throwable? = null
+            for (endpoint in candidates) {
+                val attempt = runCatching {
+                    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 12_000
+                        readTimeout = 20_000
+                        if (config.apiKey.isNotBlank()) {
+                            setRequestProperty("Authorization", "Bearer ${config.apiKey}")
+                        }
+                    }
+                    try {
+                        val code = conn.responseCode
+                        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                        val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                        if (code !in 200..299) {
+                            error(parseApiError(code, body))
+                        }
+                        parseModelIdsFromJson(body)
+                    } finally {
+                        conn.disconnect()
+                    }
                 }
+                if (attempt.isSuccess) return@runCatching attempt.getOrThrow()
+                lastErr = attempt.exceptionOrNull()
             }
-            try {
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
-                if (code !in 200..299) {
-                    error(parseApiError(code, body))
-                }
-                parseModelIdsFromJson(body)
-            } finally {
-                conn.disconnect()
-            }
+            throw (lastErr ?: IllegalStateException(L10n.aiNoNetwork))
         }.recoverCatching { err ->
             throw IllegalStateException(formatThrowable(err), err)
         }
@@ -391,6 +399,30 @@ class AiClient {
             is SocketTimeoutException -> L10n.aiTimeout
             is UnknownHostException, is ConnectException -> L10n.aiNoNetwork
             else -> err.message?.takeIf { it.isNotBlank() } ?: L10n.aiNoNetwork
+        }
+
+        fun extractChatContent(json: JSONObject): String {
+            val msg = json.optJSONArray("choices")
+                ?.optJSONObject(0)
+                ?.optJSONObject("message")
+                ?: return ""
+            if (msg.isNull("content")) return ""
+            val raw = msg.opt("content") ?: return ""
+            return when (raw) {
+                is String -> raw.trim()
+                is JSONArray -> buildString {
+                    for (i in 0 until raw.length()) {
+                        val part = raw.opt(i)
+                        when (part) {
+                            is String -> append(part)
+                            is JSONObject -> {
+                                if (!part.isNull("text")) append(part.optString("text", ""))
+                            }
+                        }
+                    }
+                }.trim()
+                else -> raw.toString().trim()
+            }
         }
 
         fun parseModelIdsFromJson(rawJson: String): List<String> {
@@ -454,6 +486,7 @@ class AiClient {
                - DRD.findApp(query) -> JSON {label, packageName} or '{}'
                - DRD.launchApp(pkg) -> boolean
                - DRD.launchAppByName(query) -> boolean (smart fuzzy/translit launch)
+               - DRD.openUrl(url) -> boolean (opens external http/https link in browser; normal <a href="https://..."> links also open externally)
                - DRD.getStorage(k) / DRD.setStorage(k, v)
                - DRD.getNextAlarm() -> '{"time":"07:30","timestamp":...}' or '{}'
                - DRD.getMedia() -> '{"title":"...","artist":"...","isPlaying":true,"hasSession":true}'

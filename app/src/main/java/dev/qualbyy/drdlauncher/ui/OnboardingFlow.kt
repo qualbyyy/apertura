@@ -16,13 +16,19 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import dev.qualbyy.drdlauncher.data.AppEntry
 import dev.qualbyy.drdlauncher.data.ContrastMode
 import dev.qualbyy.drdlauncher.data.FontProfile
 import dev.qualbyy.drdlauncher.data.LauncherStore
 import dev.qualbyy.drdlauncher.data.ScrollDirection
 import dev.qualbyy.drdlauncher.data.SurfaceStyle
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.max
 
 /**
  * 4-step Typographic Metro first-run onboarding flow matching Apertura's Settings Hub:
@@ -35,6 +41,7 @@ class OnboardingFlow(
     private val context: Context,
     private val container: FrameLayout,
     private val store: LauncherStore,
+    private val scope: CoroutineScope,
     private val appsProvider: () -> List<AppEntry>,
     private val onPickPhoto: ((Uri) -> Unit) -> Unit,
     private val onPickFont: ((Uri) -> Unit) -> Unit,
@@ -121,6 +128,16 @@ class OnboardingFlow(
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            v.setPadding(
+                dp(Ds.SPACE_LG),
+                lastSafeTopPx + dp(10),
+                dp(Ds.SPACE_LG),
+                max(lastSafeBottomPx + dp(16), ime.bottom + dp(12))
+            )
+            insets
+        }
 
         // Metro top bar: APERTURA · 01 / 04 + пропустить
         val topBar = LinearLayout(context).apply {
@@ -133,7 +150,7 @@ class OnboardingFlow(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         topBar.addView(TextView(context).apply {
-            text = "пропустить"
+            text = L10n.t("пропустить", "skip", "omitir", "überspringen", "passer", "跳过")
             Ds.applyLabel(this, appearance, palette.sheetInkMuted)
             minimumHeight = dp(Ds.TOUCH_MIN_DP)
             gravity = Gravity.CENTER_VERTICAL
@@ -183,7 +200,7 @@ class OnboardingFlow(
             gravity = Gravity.CENTER_VERTICAL
         }
         if (step > 0) {
-            nav.addView(ui.metroButton("назад", palette, appearance, primary = false) {
+            nav.addView(ui.metroButton(L10n.t("назад", "back", "atrás", "zurück", "retour", "返回"), palette, appearance, primary = false) {
                 step--
                 renderStep()
             })
@@ -191,7 +208,7 @@ class OnboardingFlow(
         nav.addView(View(context).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
-        nav.addView(ui.metroButton(if (step < 3) "далее" else "начать", palette, appearance, primary = true) {
+        nav.addView(ui.metroButton(if (step < 3) L10n.t("далее", "next", "siguiente", "weiter", "suivant", "下一步") else L10n.t("начать", "start", "empezar", "starten", "commencer", "开始"), palette, appearance, primary = true) {
             if (step == 2) {
                 store.setPinnedPackages(selectedPins.toList())
             }
@@ -204,15 +221,19 @@ class OnboardingFlow(
         })
         root.addView(nav)
         container.addView(root)
+        ViewCompat.requestApplyInsets(root)
     }
 
     private fun buildStepStyle(body: LinearLayout, palette: ResolvedPalette) {
         body.addView(TextView(context).apply {
-            text = "стиль"
+            text = L10n.tabStyle
             Ds.applyPageTitle(this, appearance, palette.sheetInk)
         })
         body.addView(TextView(context).apply {
-            text = "шрифт, акцент и поверхность — единый язык для всего лаунчера и виджетов"
+            text = L10n.t(
+                "шрифт, акцент и поверхность — единый язык для всего лаунчера и виджетов",
+                "font, accent and surface — one cohesive visual language across launcher & widgets"
+            )
             Ds.applySettingSub(this, appearance, palette.sheetInkSecondary)
             setPadding(0, dp(4), 0, dp(16))
         })
@@ -245,11 +266,11 @@ class OnboardingFlow(
             Ds.applyMetric(this, appearance, palette.inkPrimary, 30f)
         })
         miniCard.addView(TextView(context).apply {
-            text = "вторник · 47%"
+            text = L10n.t("вторник · 47%", "tuesday · 47%", "martes · 47%", "dienstag · 47%", "mardi · 47%", "周二 · 47%")
             Ds.applyBody(this, appearance, palette.inkSecondary, 12f)
         })
         previewBox.addView(miniCard)
-        listOf("Telegram", "Камера", "Музыка").forEach { appName ->
+        listOf("Telegram", L10n.t("Камера", "Camera"), L10n.t("Музыка", "Music")).forEach { appName ->
             previewBox.addView(TextView(context).apply {
                 text = appName
                 Ds.applyAppRow(this, appearance, palette.inkPrimary, isHome = true)
@@ -260,21 +281,23 @@ class OnboardingFlow(
         }
         body.addView(previewBox)
 
-        body.addView(ui.metroSectionLabel("шрифт", palette, appearance))
+        body.addView(ui.metroSectionLabel(L10n.fontSection, palette, appearance))
         val fonts = FontProfile.entries
         body.addView(
             ui.metroOptionStrip(palette, appearance, fonts.map { it.label }, fonts.indexOf(appearance.fontProfile)) { idx ->
                 val chosen = fonts[idx]
                 if (chosen == FontProfile.CUSTOM && appearance.customFontPath.isBlank()) {
                     onPickFont { uri ->
-                        val p = store.importFont(uri)
-                        if (p != null) {
-                            appearance = appearance.copy(fontProfile = FontProfile.CUSTOM, customFontPath = p)
-                            store.saveAppearance(appearance)
-                            onAppearanceChanged()
-                            renderStep()
-                        } else {
-                            Toast.makeText(context, "не удалось прочитать .ttf/.otf", Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            val p = withContext(Dispatchers.IO) { store.importFont(uri) }
+                            if (p != null) {
+                                appearance = appearance.copy(fontProfile = FontProfile.CUSTOM, customFontPath = p)
+                                store.saveAppearance(appearance)
+                                onAppearanceChanged()
+                                renderStep()
+                            } else {
+                                MetroNotice.show(L10n.t("не удалось прочитать .ttf/.otf", "failed to read .ttf/.otf"))
+                            }
                         }
                     }
                 } else {
@@ -286,7 +309,7 @@ class OnboardingFlow(
             }
         )
 
-        body.addView(ui.metroSectionLabel("акцент", palette, appearance))
+        body.addView(ui.metroSectionLabel(L10n.accentSection, palette, appearance))
         body.addView(
             ui.metroAccentPicker(palette, appearance, appearance.accentPreset) { preset ->
                 appearance = appearance.copy(accentPreset = preset)
@@ -296,7 +319,7 @@ class OnboardingFlow(
             }
         )
 
-        body.addView(ui.metroSectionLabel("мини-виджеты", palette, appearance))
+        body.addView(ui.metroSectionLabel(L10n.t("мини-виджеты", "mini widgets"), palette, appearance))
         val surfaces = SurfaceStyle.entries
         body.addView(
             ui.metroOptionStrip(palette, appearance, surfaces.map { it.label.lowercase() }, surfaces.indexOf(appearance.surfaceStyle)) { idx ->
@@ -307,7 +330,7 @@ class OnboardingFlow(
             }
         )
 
-        body.addView(ui.metroSectionLabel("прокрутка виджетов", palette, appearance))
+        body.addView(ui.metroSectionLabel(L10n.t("прокрутка виджетов", "widget scroll"), palette, appearance))
         val scrolls = ScrollDirection.entries
         body.addView(
             ui.metroOptionStrip(palette, appearance, scrolls.map { it.label.lowercase() }, scrolls.indexOf(appearance.scrollDirection)) { idx ->
@@ -320,30 +343,35 @@ class OnboardingFlow(
 
     private fun buildStepWallpaper(body: LinearLayout, palette: ResolvedPalette) {
         body.addView(TextView(context).apply {
-            text = "обои"
+            text = L10n.tabWallpaper
             Ds.applyPageTitle(this, appearance, palette.sheetInk)
         })
         body.addView(TextView(context).apply {
-            text = "лаунчер сам считывает яркость твоих обоев и подстраивает контраст текста"
+            text = L10n.t(
+                "лаунчер сам считывает яркость твоих обоев и подстраивает контраст текста",
+                "the launcher reads your wallpaper brightness and adapts text contrast automatically"
+            )
             Ds.applySettingSub(this, appearance, palette.sheetInkSecondary)
             setPadding(0, dp(4), 0, dp(16))
         })
 
         body.addView(
-            ui.metroRow(palette, appearance, "выбрать своё фото", "открыть галерею") {
+            ui.metroRow(palette, appearance, L10n.t("выбрать своё фото", "choose custom photo"), L10n.t("открыть галерею", "open gallery")) {
                 onPickPhoto { uri ->
-                    val path = store.importImage(uri, "wall")
-                    if (path != null) {
-                        val cur = store.getWallpaperConfig()
-                        store.saveWallpaperConfig(cur.copy(customImagePath = path))
-                        onWallpaperChanged()
-                        renderStep()
+                    scope.launch {
+                        val path = withContext(Dispatchers.IO) { store.importImage(uri, "wall") }
+                        if (path != null) {
+                            val cur = store.getWallpaperConfig()
+                            store.saveWallpaperConfig(cur.copy(customImagePath = path))
+                            onWallpaperChanged()
+                            renderStep()
+                        }
                     }
                 }
             }
         )
         body.addView(
-            ui.metroRow(palette, appearance, "системные обои", "живой параллакс рабочего стола") {
+            ui.metroRow(palette, appearance, L10n.t("системные обои", "system wallpaper"), L10n.t("живой параллакс рабочего стола", "live desktop parallax")) {
                 val cur = store.getWallpaperConfig()
                 store.saveWallpaperConfig(cur.copy(customImagePath = ""))
                 onWallpaperChanged()
@@ -351,7 +379,7 @@ class OnboardingFlow(
             }
         )
 
-        body.addView(ui.metroSectionLabel("контраст текста", palette, appearance))
+        body.addView(ui.metroSectionLabel(L10n.contrastSection, palette, appearance))
         val contrasts = ContrastMode.entries
         body.addView(
             ui.metroOptionStrip(palette, appearance, contrasts.map { it.label.lowercase() }, contrasts.indexOf(appearance.contrastMode)) { idx ->
@@ -365,17 +393,17 @@ class OnboardingFlow(
 
     private fun buildStepApps(body: LinearLayout, palette: ResolvedPalette) {
         body.addView(TextView(context).apply {
-            text = "приложения"
+            text = L10n.appsTitle
             Ds.applyPageTitle(this, appearance, palette.sheetInk)
         })
         val counter = TextView(context).apply {
-            text = "выбери 3–6 главных для экрана · выбрано: ${selectedPins.size}"
+            text = L10n.t("выбери 3–6 главных для экрана · выбрано: ${selectedPins.size}", "pick 3–6 favorite apps · selected: ${selectedPins.size}")
             Ds.applySettingSub(this, appearance, palette.sheetInkSecondary)
             setPadding(0, dp(4), 0, dp(14))
         }
         body.addView(counter)
 
-        val search = ui.metroInput("поиск...", "", palette, appearance)
+        val search = ui.metroInput(L10n.t("поиск...", "search..."), "", palette, appearance)
         body.addView(search)
 
         val listBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -389,28 +417,38 @@ class OnboardingFlow(
             else allApps.filter { it.label.lowercase().contains(query) }
 
             filtered.forEach { app ->
-                val checked = app.packageName in selectedPins
+                var checked = app.key in selectedPins || (app.userSerial == 0L && app.packageName in selectedPins)
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     minimumHeight = dp(Ds.TOUCH_MIN_DP)
                     setPadding(0, dp(8), 0, dp(8))
                 }
-                row.addView(TextView(context).apply {
-                    text = app.label
+                val labelTv = TextView(context).apply {
+                    text = if (app.isWorkProfile) Ds.withWorkBadge(context, app.label, palette.sheetInk) else app.label
                     Ds.applyAppRow(this, appearance, if (checked) palette.sheetInk else palette.sheetInkSecondary)
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                })
-                row.addView(TextView(context).apply {
+                }
+                val markTv = TextView(context).apply {
                     text = if (checked) "✓" else "+"
                     Ds.applyLabel(this, appearance, if (checked) palette.accent else palette.sheetInkMuted, 16f)
-                })
+                }
+                row.addView(labelTv)
+                row.addView(markTv)
                 row.setOnClickListener {
                     Haptics.tick(it)
-                    if (app.packageName in selectedPins) selectedPins.remove(app.packageName)
-                    else selectedPins.add(app.packageName)
-                    counter.text = "выбери 3–6 главных для экрана · выбрано: ${selectedPins.size}"
-                    renderList(search.text.toString())
+                    if (checked) {
+                        selectedPins.remove(app.key)
+                        if (app.userSerial == 0L) selectedPins.remove(app.packageName)
+                        checked = false
+                    } else {
+                        selectedPins.add(app.key)
+                        checked = true
+                    }
+                    labelTv.setTextColor(if (checked) palette.sheetInk else palette.sheetInkSecondary)
+                    markTv.text = if (checked) "✓" else "+"
+                    markTv.setTextColor(if (checked) palette.accent else palette.sheetInkMuted)
+                    counter.text = L10n.t("выбери 3–6 главных для экрана · выбрано: ${selectedPins.size}", "pick 3–6 favorite apps · selected: ${selectedPins.size}")
                 }
                 listBox.addView(row)
             }
@@ -428,27 +466,27 @@ class OnboardingFlow(
 
     private fun buildStepFinish(body: LinearLayout, palette: ResolvedPalette) {
         body.addView(TextView(context).apply {
-            text = "старт"
+            text = L10n.t("старт", "ready", "listo", "fertig", "prêt", "开始")
             Ds.applyPageTitle(this, appearance, palette.sheetInk)
         })
         body.addView(TextView(context).apply {
-            text = "ничего лишнего на экране — всё управление на жестах"
+            text = L10n.t("ничего лишнего на экране — всё управление на жестах", "clean home screen — everything works with gestures")
             Ds.applySettingSub(this, appearance, palette.sheetInkSecondary)
             setPadding(0, dp(4), 0, dp(14))
         })
 
         val isVert = appearance.scrollDirection == ScrollDirection.VERTICAL
         val gestures = listOf(
-            (if (isVert) "свайп вправо" else "свайп вверх") to "все приложения и поиск",
-            (if (isVert) "свайп влево / удержание" else "свайп вниз / удержание") to "меню настроек Apertura",
-            (if (isVert) "свайп вверх / вниз" else "свайп влево / вправо") to "полноэкранные виджеты",
-            "двойной тап" to "быстрый AI-экран"
+            (if (isVert) L10n.t("свайп вправо", "swipe right") else L10n.t("свайп вверх", "swipe up")) to L10n.t("все приложения и поиск", "all apps & search"),
+            (if (isVert) L10n.t("свайп влево / удержание", "swipe left / hold") else L10n.t("свайп вниз / удержание", "swipe down / hold")) to L10n.t("меню настроек Apertura", "Apertura settings menu"),
+            (if (isVert) L10n.t("свайп вверх / вниз", "swipe up / down") else L10n.t("свайп влево / вправо", "swipe left / right")) to L10n.t("полноэкранные виджеты", "fullscreen widgets"),
+            L10n.t("двойной тап", "double tap") to L10n.t("быстрый AI-экран", "quick AI screen")
         )
         gestures.forEach { (g, desc) ->
             body.addView(ui.metroRow(palette, appearance, g, desc) {})
         }
 
-        body.addView(ui.metroSectionLabel("ai-ключ (необязательно сейчас)", palette, appearance))
+        body.addView(ui.metroSectionLabel(L10n.t("ai-ключ (необязательно сейчас)", "ai api key (optional)"), palette, appearance))
         val keyInput = ui.metroInput(
             "OpenRouter / OpenAI / Gemini API key",
             pendingApiKey ?: store.getAiConfig().apiKey,
@@ -463,13 +501,15 @@ class OnboardingFlow(
             }
             override fun afterTextChanged(s: Editable?) {}
         })
-        keyInput.setOnFocusChangeListener { _, hasFocus ->
+        val prevFocusListener = keyInput.onFocusChangeListener
+        keyInput.setOnFocusChangeListener { v, hasFocus ->
+            prevFocusListener?.onFocusChange(v, hasFocus)
             if (!hasFocus) flushApiKey()
         }
         body.addView(keyInput)
 
         body.addView(
-            ui.metroRow(palette, appearance, "лаунчер по умолчанию", "выбрать Apertura в системе →") {
+            ui.metroRow(palette, appearance, L10n.t("лаунчер по умолчанию", "default launcher"), L10n.t("выбрать Apertura в системе →", "select Apertura in system →")) {
                 runCatching { context.startActivity(Intent(Settings.ACTION_HOME_SETTINGS)) }
             }
         )

@@ -47,6 +47,7 @@ class SheetSurface(
 ) {
     private data class SheetEntry(
         val view: View,
+        val bgTarget: View = view,
         var onCancel: (() -> Unit)? = null,
         var onBackInterceptor: (() -> Boolean)? = null,
         var onReveal: (() -> Unit)? = null
@@ -64,6 +65,13 @@ class SheetSurface(
 
     val isOpen: Boolean
         get() = !dismissing && container.visibility == View.VISIBLE && container.childCount > 0
+
+    /** Live-updates the translucent background color of all currently presented sheets. */
+    fun updateSheetBackground(color: Int) {
+        backStack.forEach { entry ->
+            entry.bgTarget.setBackgroundColor(color)
+        }
+    }
 
     fun setTopBackInterceptor(interceptor: (() -> Boolean)?) {
         backStack.lastOrNull()?.onBackInterceptor = interceptor
@@ -93,8 +101,18 @@ class SheetSurface(
         if (backStack.size > 1) {
             pop(triggerCancel = false)
         } else {
-            dismiss()
+            dismiss(triggerCancel = false)
         }
+    }
+
+    private fun clearStackAndNotifyCancel() {
+        while (backStack.isNotEmpty()) {
+            val entry = backStack.removeLast()
+            val cb = entry.onCancel
+            entry.onCancel = null
+            cb?.invoke()
+        }
+        activePivotScrolls.clear()
     }
 
     private fun pop(triggerCancel: Boolean) {
@@ -125,20 +143,20 @@ class SheetSurface(
         }
     }
 
-    fun dismiss() {
+    fun dismiss(triggerCancel: Boolean = true) {
         if (container.visibility != View.VISIBLE || dismissing) return
         dismissing = true
-        while (backStack.isNotEmpty()) {
-            val entry = backStack.removeLast()
-            val cb = entry.onCancel
-            entry.onCancel = null
-            cb?.invoke()
+        if (triggerCancel) {
+            clearStackAndNotifyCancel()
+        } else {
+            backStack.clear()
+            activePivotScrolls.clear()
         }
         context.getSystemService(InputMethodManager::class.java)
             ?.hideSoftInputFromWindow(container.windowToken, 0)
         onBlurChange?.invoke(false)
 
-        container.animate().cancel()
+        container.animate().setListener(null).withEndAction(null).cancel()
         container.animate()
             .alpha(0f)
             .setDuration(140)
@@ -163,13 +181,13 @@ class SheetSurface(
         push: Boolean = false,
         onCancel: (() -> Unit)? = null
     ) {
-        container.animate().cancel()
+        container.animate().setListener(null).withEndAction(null).cancel()
         dismissing = false
         val isPushed = push && backStack.isNotEmpty()
         if (isPushed) {
             backStack.lastOrNull()?.view?.visibility = View.GONE
         } else {
-            backStack.clear()
+            clearStackAndNotifyCancel()
             container.removeAllViews()
         }
         onBlurChange?.invoke(true)
@@ -196,6 +214,16 @@ class SheetSurface(
                 0,
                 max(max(dp(18), nav.bottom), ime.bottom)
             )
+            if (ime.bottom > 0) {
+                v.post {
+                    v.findFocus()?.let { focused ->
+                        focused.requestRectangleOnScreen(
+                            android.graphics.Rect(0, 0, focused.width, focused.height + dp(28)),
+                            false
+                        )
+                    }
+                }
+            }
             insets
         }
 
@@ -248,7 +276,6 @@ class SheetSurface(
                 val isPrimary = !isDanger && idx == footerActions.lastIndex
                 footer.addView(
                     metroButton(label, palette, appearance, primary = isPrimary, isDanger = isDanger, compact = compactRow) {
-                        entry.onCancel = null
                         action()
                     }.apply {
                         layoutParams = if (compactRow) {
@@ -303,6 +330,7 @@ class SheetSurface(
         val safeInitial = initialTab.coerceIn(0, (categories.size - 1).coerceAtLeast(0))
         activePivotScrolls.clear()
         activePivotTab = safeInitial
+        var scrollRestored = false
 
         val headerScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
@@ -345,7 +373,8 @@ class SheetSurface(
                         addView(pageContent)
                     }
                     scroll.addView(wrap)
-                    if (position == safeInitial && initialScrollY > 0) {
+                    if (!scrollRestored && position == safeInitial && initialScrollY > 0) {
+                        scrollRestored = true
                         scroll.post { scroll.scrollTo(0, initialScrollY) }
                     }
                 }
@@ -423,13 +452,13 @@ class SheetSurface(
         push: Boolean = false,
         onCancel: (() -> Unit)? = null
     ) {
-        container.animate().cancel()
+        container.animate().setListener(null).withEndAction(null).cancel()
         dismissing = false
         val isPushed = push && backStack.isNotEmpty()
         if (isPushed) {
             backStack.lastOrNull()?.view?.visibility = View.GONE
         } else {
-            backStack.clear()
+            clearStackAndNotifyCancel()
             container.removeAllViews()
         }
         onBlurChange?.invoke(true)
@@ -440,7 +469,6 @@ class SheetSurface(
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        val entry = SheetEntry(view = wrapper, onCancel = onCancel)
 
         val scrim = View(context).apply {
             setBackgroundColor(0x66000000)
@@ -464,12 +492,40 @@ class SheetSurface(
                 Gravity.BOTTOM
             )
         }
+        val entry = SheetEntry(view = wrapper, bgTarget = panel, onCancel = onCancel)
+
+        val scroll = MaxHeightScrollView(context, maxH).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
 
         ViewCompat.setOnApplyWindowInsetsListener(panel) { v, insets ->
-            val imeOrNav = insets.getInsets(
-                WindowInsetsCompat.Type.ime() or WindowInsetsCompat.Type.navigationBars()
-            )
-            v.setPadding(0, 0, 0, max(dp(18), imeOrNav.bottom))
+            val cutout = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.displayCutout())
+            val nav = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val bottomPad = max(max(dp(18), nav.bottom), ime.bottom)
+            v.setPadding(0, 0, 0, bottomPad)
+            val screenH = context.resources.displayMetrics.heightPixels
+            val chromeReserve = max(dp(24), cutout.top + dp(12)) + dp(164) + bottomPad
+            val nextMaxH = if (ime.bottom > 0) {
+                (screenH - chromeReserve).coerceIn(dp(110), maxH)
+            } else {
+                maxH
+            }
+            if (scroll.maxH != nextMaxH) {
+                scroll.maxH = nextMaxH
+                scroll.requestLayout()
+            }
+            if (ime.bottom > 0) {
+                scroll.post {
+                    v.findFocus()?.let { focused ->
+                        focused.requestRectangleOnScreen(
+                            android.graphics.Rect(0, 0, focused.width, focused.height + dp(28)),
+                            false
+                        )
+                    }
+                }
+            }
             insets
         }
 
@@ -507,10 +563,6 @@ class SheetSurface(
         })
         panel.addView(header)
 
-        val scroll = MaxHeightScrollView(context, maxH).apply {
-            isVerticalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-        }
         val bodyWrap = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(Ds.SPACE_LG), dp(4), dp(Ds.SPACE_LG), dp(10))
@@ -532,7 +584,6 @@ class SheetSurface(
                 val isPrimary = !isDanger && idx == footerActions.lastIndex
                 footer.addView(
                     metroButton(label, palette, appearance, primary = isPrimary, isDanger = isDanger, compact = compactRow) {
-                        entry.onCancel = null
                         action()
                     }.apply {
                         layoutParams = if (compactRow) {
@@ -629,6 +680,7 @@ class SheetSurface(
         appearance: AppearanceConfig,
         title: String,
         initial: Boolean,
+        onControllerReady: (((Boolean) -> Unit) -> Unit)? = null,
         onToggle: (Boolean) -> Unit
     ): LinearLayout {
         var state = initial
@@ -679,6 +731,10 @@ class SheetSurface(
             }
         }
         renderSwitch(false)
+        onControllerReady?.invoke { nextState ->
+            state = nextState
+            renderSwitch(true)
+        }
 
         row.setOnClickListener {
             state = !state
@@ -696,6 +752,7 @@ class SheetSurface(
         appearance: AppearanceConfig,
         options: List<String>,
         initialIndex: Int,
+        onControllerReady: (((Int) -> Unit) -> Unit)? = null,
         onSelect: (Int) -> Unit
     ): View {
         var active = initialIndex.coerceIn(0, (options.size - 1).coerceAtLeast(0))
@@ -746,6 +803,12 @@ class SheetSurface(
             row.addView(col)
         }
         refresh()
+        onControllerReady?.invoke { idx ->
+            if (idx in options.indices) {
+                active = idx
+                refresh()
+            }
+        }
         scroll.addView(row)
         return scroll
     }
@@ -774,8 +837,20 @@ class SheetSurface(
             setPadding(0, dp(4), 0, 0)
         }
 
+        var currentSelected = selected
+        val boxes = mutableListOf<Pair<AccentPreset, FrameLayout>>()
+        fun refreshSwatches() {
+            boxes.forEach { (preset, box) ->
+                val isSel = preset == currentSelected
+                box.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    setColor(Color.TRANSPARENT)
+                    if (isSel) setStroke(dp(2), palette.sheetInk)
+                }
+            }
+        }
+
         AccentPreset.entries.forEach { preset ->
-            val isSelected = preset == selected
             val swatchColor = when (preset) {
                 AccentPreset.MONO -> palette.sheetInk
                 AccentPreset.WALLPAPER -> palette.wallpaperAccent ?: palette.sheetInk
@@ -784,11 +859,6 @@ class SheetSurface(
             val box = FrameLayout(context).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
                     .apply { marginEnd = dp(10) }
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    setColor(Color.TRANSPARENT)
-                    if (isSelected) setStroke(dp(2), palette.sheetInk)
-                }
                 setPadding(dp(5), dp(5), dp(5), dp(5))
             }
             box.addView(View(context).apply {
@@ -800,11 +870,15 @@ class SheetSurface(
             })
             box.setOnClickListener {
                 Haptics.tick(it)
+                currentSelected = preset
                 labelView.text = preset.label
+                refreshSwatches()
                 onSelect(preset)
             }
+            boxes.add(preset to box)
             row.addView(box)
         }
+        refreshSwatches()
         scroll.addView(row)
         wrapper.addView(scroll)
         wrapper.addView(labelView)
@@ -822,6 +896,7 @@ class SheetSurface(
         tickStep: Float = 0.10f,
         valueFormatter: (Float) -> String = { "${kotlin.math.round(it * 100f).toInt()}%" },
         resetValue: Float? = null,
+        onChangeFinished: ((Float) -> Unit)? = null,
         onChanged: (Float) -> Unit
     ): View {
         val safeMax = if (max > min) max else min + 1f
@@ -915,6 +990,7 @@ class SheetSurface(
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         parent?.requestDisallowInterceptTouchEvent(false)
+                        onChangeFinished?.invoke(current)
                         return true
                     }
                 }
@@ -942,6 +1018,7 @@ class SheetSurface(
                     valueTv.text = valueFormatter(current)
                     sliderView.invalidate()
                     onChanged(current)
+                    onChangeFinished?.invoke(current)
                 }
             })
         }
@@ -976,10 +1053,12 @@ class SheetSurface(
             transformationMethod = PasswordTransformationMethod.getInstance()
             isSingleLine = true
         } else if (multiline) {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             minLines = 4
             maxLines = 9
             isSingleLine = false
         } else {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             isSingleLine = true
         }
         layoutParams = LinearLayout.LayoutParams(
@@ -1007,13 +1086,15 @@ class SheetSurface(
         maxLines = 1
         isSingleLine = true
         ellipsize = TextUtils.TruncateAt.END
-        TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
-            this,
-            10,
-            if (compact) 13 else 14,
-            1,
-            TypedValue.COMPLEX_UNIT_SP
-        )
+        if (compact) {
+            TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+                this,
+                10,
+                13,
+                1,
+                TypedValue.COMPLEX_UNIT_SP
+            )
+        }
         minimumHeight = dp(Ds.TOUCH_MIN_DP)
         gravity = Gravity.CENTER
         setPadding(dp(if (compact) 8 else 18), dp(8), dp(if (compact) 8 else 18), dp(8))
@@ -1189,7 +1270,7 @@ class SheetSurface(
         return groupBox
     }
 
-    private class MaxHeightScrollView(context: Context, private val maxH: Int) : ScrollView(context) {
+    private class MaxHeightScrollView(context: Context, var maxH: Int) : ScrollView(context) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val hMode = MeasureSpec.getMode(heightMeasureSpec)
             val hSize = MeasureSpec.getSize(heightMeasureSpec)

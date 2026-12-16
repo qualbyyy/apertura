@@ -16,11 +16,16 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
 import android.os.CountDownTimer
+import android.os.Handler
+import android.os.Looper
 import android.provider.AlarmClock
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.text.TextUtils
+import android.util.SizeF
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
@@ -41,7 +46,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
 import androidx.core.view.ViewCompat
@@ -68,8 +72,10 @@ import dev.qualbyy.drdlauncher.data.WidgetPlacement
 import dev.qualbyy.drdlauncher.ui.AiProviderIconDrawable
 import dev.qualbyy.drdlauncher.ui.AppIconManager
 import dev.qualbyy.drdlauncher.ui.Ds
+import dev.qualbyy.drdlauncher.ui.FolderIconLibrary
 import dev.qualbyy.drdlauncher.ui.Haptics
 import dev.qualbyy.drdlauncher.ui.L10n
+import dev.qualbyy.drdlauncher.ui.MetroNotice
 import dev.qualbyy.drdlauncher.ui.ResolvedPalette
 import dev.qualbyy.drdlauncher.ui.WallpaperThemeEngine
 import dev.qualbyy.drdlauncher.ui.attachSpringPress
@@ -82,6 +88,8 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 
 class WidgetRenderer(
     private val context: Context,
@@ -100,6 +108,7 @@ class WidgetRenderer(
     private val onJsPromptRequest: ((title: String, defaultValue: String, onResult: (String?) -> Unit) -> Unit)? = null,
     private val iconManager: AppIconManager? = null,
     private val weatherRepo: WeatherRepository? = null,
+    private val onRequestLocation: (((Boolean) -> Unit) -> Unit)? = null,
     private val onLongPressCompactWidget: ((WidgetItem) -> Unit)? = null
 ) {
     private val density = context.resources.displayMetrics.density
@@ -111,6 +120,26 @@ class WidgetRenderer(
     /** In-memory AI session history so rebuildPages() never wipes the active chat. */
     private val aiChatHistory = mutableListOf<ChatMessage>()
     private var pendingAiPrompt: String? = null
+
+    /** Live AppWidgetHostView cache keyed by appWidgetId so resizes/moves/edits never reset system widget state. */
+    private val systemHostViews = mutableMapOf<Int, android.appwidget.AppWidgetHostView>()
+    private val systemHostSizes = mutableMapOf<Int, Pair<Int, Int>>()
+
+    fun releaseSystemWidget(appWidgetId: Int) {
+        if (appWidgetId < 0) return
+        systemHostSizes.remove(appWidgetId)
+        systemHostViews.remove(appWidgetId)?.let { v ->
+            (v.parent as? ViewGroup)?.removeView(v)
+        }
+    }
+
+    fun clearSystemWidgets() {
+        systemHostViews.values.forEach { v ->
+            (v.parent as? ViewGroup)?.removeView(v)
+        }
+        systemHostViews.clear()
+        systemHostSizes.clear()
+    }
 
     fun clearAiChatHistory() {
         aiChatHistory.clear()
@@ -124,6 +153,16 @@ class WidgetRenderer(
         val appearance = store.getAppearance()
         val palette = WallpaperThemeEngine.resolvePalette(context, store.getWallpaperConfig(), appearance)
         return appearance to palette
+    }
+
+    private fun triggerWidgetLongPress(view: View, item: WidgetItem, isCompact: Boolean): Boolean {
+        Haptics.longPress(view)
+        if (isCompact && onLongPressCompactWidget != null) {
+            onLongPressCompactWidget.invoke(item)
+        } else {
+            onEditWidget(item)
+        }
+        return true
     }
 
     fun buildView(item: WidgetItem, isPreview: Boolean = false): View {
@@ -148,13 +187,7 @@ class WidgetRenderer(
                     view.attachSpringPress(0.97f)
                 }
                 view.setOnLongClickListener {
-                    Haptics.longPress(it)
-                    if (isCompact && onLongPressCompactWidget != null) {
-                        onLongPressCompactWidget.invoke(item)
-                    } else {
-                        onEditWidget(item)
-                    }
-                    true
+                    triggerWidgetLongPress(it, item, isCompact)
                 }
             }
         }
@@ -163,6 +196,7 @@ class WidgetRenderer(
     /** Explicitly destroys nested WebViews to prevent renderer leaks on page/preview rebuilds. */
     fun destroyWebViews(view: View) {
         if (view is WebView) {
+            (view.tag as? AtomicReference<*>)?.set(null)
             view.stopLoading()
             view.onPause()
             view.removeJavascriptInterface("DRD")
@@ -208,7 +242,7 @@ class WidgetRenderer(
     private fun launchCustomTapApp(item: WidgetItem): Boolean {
         val pkg = item.tapAppPackage.trim()
         if (pkg.isEmpty()) return false
-        return appRepo.launch(pkg)
+        return appRepo.launchAppKey(pkg, store.getPinnedShortcuts())
     }
 
     private fun cardContainer(
@@ -233,7 +267,7 @@ class WidgetRenderer(
             clipToPadding = true
             gravity = horizontalGravity(item.align)
             if (isMini) {
-                if (appearance.surfaceStyle == SurfaceStyle.BORDERLESS) {
+                if (appearance.surfaceStyle == SurfaceStyle.BORDERLESS || item.effectiveCols == 1) {
                     setPadding(dp(6), dp(6), dp(6), dp(6))
                 } else {
                     setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -264,14 +298,32 @@ class WidgetRenderer(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         )
-        val upper = maxSp.toInt().coerceAtLeast(16)
+        val upper = maxSp.toInt().coerceAtLeast(14)
+        val minSp = 10f
         TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
             this,
-            12,
+            minSp.toInt(),
             upper,
             1,
             TypedValue.COMPLEX_UNIT_SP
         )
+        val targetPx = upper * resources.displayMetrics.scaledDensity
+        val minPx = minSp * resources.displayMetrics.scaledDensity
+        addOnLayoutChangeListener { v, left, _, right, _, _, _, _, _ ->
+            val tv = v as TextView
+            val avail = (right - left) - tv.paddingLeft - tv.paddingRight
+            val str = tv.text?.toString().orEmpty()
+            if (avail <= 0 || str.isEmpty()) return@addOnLayoutChangeListener
+            val curPx = tv.textSize
+            val measured = tv.paint.measureText(str)
+            if (measured > avail * 0.98f && curPx > minPx + 0.5f) {
+                val nextPx = (curPx * (avail * 0.94f / measured)).coerceIn(minPx, targetPx)
+                if (kotlin.math.abs(nextPx - curPx) >= 0.8f) {
+                    TextViewCompat.setAutoSizeTextTypeWithDefaults(tv, TextViewCompat.AUTO_SIZE_TEXT_TYPE_NONE)
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, nextPx)
+                }
+            }
+        }
     }
 
     private fun microLabel(
@@ -349,24 +401,29 @@ class WidgetRenderer(
                     }
                 }
             }
-        }
-        root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) {
-                updateNow()
-                if (!registered) {
-                    runCatching {
-                        context.registerReceiver(timeReceiver, timeFilter)
-                        registered = true
+            root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    updateNow()
+                    if (!registered) {
+                        runCatching {
+                            ContextCompat.registerReceiver(
+                                context,
+                                timeReceiver,
+                                timeFilter,
+                                ContextCompat.RECEIVER_NOT_EXPORTED
+                            )
+                            registered = true
+                        }
                     }
                 }
-            }
-            override fun onViewDetachedFromWindow(v: View) {
-                if (registered) {
-                    runCatching { context.unregisterReceiver(timeReceiver) }
-                    registered = false
+                override fun onViewDetachedFromWindow(v: View) {
+                    if (registered) {
+                        runCatching { context.unregisterReceiver(timeReceiver) }
+                        registered = false
+                    }
                 }
-            }
-        })
+            })
+        }
         return root
     }
 
@@ -451,26 +508,33 @@ class WidgetRenderer(
         }
         updateFromIntent(context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)))
 
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context?, intent: Intent?) = updateFromIntent(intent)
-        }
-        var registered = false
-        root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) {
-                if (!registered) {
-                    runCatching {
-                        context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                        registered = true
+        if (!isPreview) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) = updateFromIntent(intent)
+            }
+            var registered = false
+            root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    if (!registered) {
+                        runCatching {
+                            ContextCompat.registerReceiver(
+                                context,
+                                receiver,
+                                IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                                ContextCompat.RECEIVER_NOT_EXPORTED
+                            )
+                            registered = true
+                        }
                     }
                 }
-            }
-            override fun onViewDetachedFromWindow(v: View) {
-                if (registered) {
-                    runCatching { context.unregisterReceiver(receiver) }
-                    registered = false
+                override fun onViewDetachedFromWindow(v: View) {
+                    if (registered) {
+                        runCatching { context.unregisterReceiver(receiver) }
+                        registered = false
+                    }
                 }
-            }
-        })
+            })
+        }
 
         content.addView(pctView)
         content.addView(stateView)
@@ -495,7 +559,7 @@ class WidgetRenderer(
         val hGrav = horizontalGravity(item.align)
         content.addView(microLabel(item.title, item.align, appearance, palette, scale))
         content.addView(TextView(context).apply {
-            text = item.body.ifBlank { "тапни, чтобы записать мысль" }
+            text = item.body.ifBlank { L10n.notePlaceholder }
             if (isMini) Ds.applyBody(this, appearance, palette.inkPrimary, 13f * scale)
             else Ds.applyTitle(this, appearance, palette.inkPrimary, (if (isPreview) 19f else 24f) * scale)
             maxLines = if (isMini) 4 else if (isPreview) 4 else 12
@@ -533,7 +597,7 @@ class WidgetRenderer(
         var running = saved.isRunning && saved.endTimeMs > nowMs
         var remainingMs = when {
             running -> (saved.endTimeMs - nowMs).coerceAtLeast(1000L)
-            saved.pausedRemainingMs in 1000L until totalMs -> saved.pausedRemainingMs
+            saved.pausedRemainingMs in 1L until totalMs -> saved.pausedRemainingMs
             else -> totalMs
         }
         val finishedWhileAway = saved.isRunning && saved.endTimeMs in 1..nowMs
@@ -562,10 +626,10 @@ class WidgetRenderer(
         }
         val stateView = TextView(context).apply {
             text = when {
-                running -> "фокус"
-                finishedWhileAway -> "готово"
-                remainingMs < totalMs -> "пауза"
-                else -> "старт"
+                running -> L10n.timerFocus
+                finishedWhileAway -> L10n.timerDone
+                remainingMs < totalMs -> L10n.timerPaused
+                else -> L10n.timerStart
             }
             Ds.applyBody(
                 this,
@@ -576,9 +640,11 @@ class WidgetRenderer(
             applyAdaptiveShadow(appearance, palette)
         }
         val resetView = TextView(context).apply {
-            text = "· сброс"
+            text = L10n.timerReset
             Ds.applyBody(this, appearance, palette.inkMuted, (if (isMini) 12f else 15f) * scale.coerceIn(0.65f, 1.55f))
-            setPadding(dp(8), 0, dp(4), 0)
+            minimumHeight = dp(36)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(4), dp(8), dp(4))
             visibility = if (!running && remainingMs < totalMs) View.VISIBLE else View.GONE
             applyAdaptiveShadow(appearance, palette)
         }
@@ -597,7 +663,7 @@ class WidgetRenderer(
                     remainingMs = totalMs
                     if (!isPreview) store.clearTimerState(item.id)
                     valueView.text = "%02d:00".format(minutes)
-                    stateView.text = "готово"
+                    stateView.text = L10n.timerDone
                     stateView.setTextColor(palette.inkSecondary)
                     resetView.visibility = View.GONE
                     Haptics.confirm(root)
@@ -612,12 +678,13 @@ class WidgetRenderer(
             remainingMs = totalMs
             if (!isPreview) store.clearTimerState(item.id)
             valueView.text = "%02d:00".format(minutes)
-            stateView.text = "старт"
+            stateView.text = L10n.timerStart
             stateView.setTextColor(palette.inkSecondary)
             resetView.visibility = View.GONE
         }
 
         if (!isPreview) {
+            resetView.setOnLongClickListener { triggerWidgetLongPress(it, item, isMini) }
             root.setOnClickListener {
                 Haptics.tick(it)
                 if (launchCustomTapApp(item)) return@setOnClickListener
@@ -625,14 +692,14 @@ class WidgetRenderer(
                     timer?.cancel()
                     running = false
                     store.saveTimerState(item.id, TimerState(0L, remainingMs, false))
-                    stateView.text = "пауза"
+                    stateView.text = L10n.timerPaused
                     stateView.setTextColor(palette.inkSecondary)
                     resetView.visibility = if (remainingMs < totalMs) View.VISIBLE else View.GONE
                 } else {
                     running = true
                     val endAt = System.currentTimeMillis() + remainingMs
                     store.saveTimerState(item.id, TimerState(endAt, remainingMs, true))
-                    stateView.text = "фокус"
+                    stateView.text = L10n.timerFocus
                     stateView.setTextColor(palette.accent)
                     resetView.visibility = View.GONE
                     startCountdown(remainingMs)
@@ -651,7 +718,7 @@ class WidgetRenderer(
                         remainingMs = totalMs
                         store.clearTimerState(item.id)
                         valueView.text = "%02d:00".format(minutes)
-                        stateView.text = "готово"
+                        stateView.text = L10n.timerDone
                         stateView.setTextColor(palette.inkSecondary)
                     }
                 }
@@ -690,7 +757,8 @@ class WidgetRenderer(
         }
 
         val file = item.imagePath.takeIf { it.isNotBlank() }?.let(::File)
-        if (file != null && file.exists()) {
+        val hasPhoto = file != null && file.exists()
+        if (hasPhoto && file != null) {
             val iv = ImageView(context).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
             }
@@ -708,7 +776,7 @@ class WidgetRenderer(
             }
         } else {
             frame.addView(TextView(context).apply {
-                text = "тапни — выбери фото"
+                text = L10n.photoPlaceholder
                 Ds.applyLabel(this, appearance, palette.inkMuted, if (isMini) 12f else 15f)
                 gravity = Gravity.CENTER
             }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -745,7 +813,7 @@ class WidgetRenderer(
                 )
             }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         }
-        if (!isPreview && item.tapAppPackage.isNotBlank()) {
+        if (!isPreview && hasPhoto && item.tapAppPackage.isNotBlank()) {
             frame.setOnClickListener {
                 Haptics.tick(it)
                 launchCustomTapApp(item)
@@ -854,6 +922,7 @@ class WidgetRenderer(
                     Haptics.tick(it)
                     action()
                 }
+                setOnLongClickListener { triggerWidgetLongPress(it, item, isMini) }
             }
         }
 
@@ -887,6 +956,8 @@ class WidgetRenderer(
             outer.setOnClickListener { openMediaTarget(it) }
             titleView.setOnClickListener { openMediaTarget(it) }
             artistView.setOnClickListener { openMediaTarget(it) }
+            titleView.setOnLongClickListener { triggerWidgetLongPress(it, item, isMini) }
+            artistView.setOnLongClickListener { triggerWidgetLongPress(it, item, isMini) }
         }
 
         fun renderMedia() {
@@ -949,7 +1020,7 @@ class WidgetRenderer(
                     bindDefaultTap()
                 }
                 else -> {
-                    titleView.text = m.title.ifBlank { "без названия" }
+                    titleView.text = m.title.ifBlank { L10n.untitled }
                     artistView.text = m.artist.ifBlank { m.packageName.substringAfterLast('.') }
                     playBtn.text = if (m.isPlaying) "❚❚" else "▶"
                     val basePlayInk = if (isMini && coverBmp != null) 0xFFF6F6F3.toInt() else palette.inkPrimary
@@ -1046,11 +1117,7 @@ class WidgetRenderer(
             }
         }
 
-        val initialGreeting = if (aiCfg.apiKey.isBlank()) {
-            "укажи свой api-ключ (openrouter, openai, gemini, ollama) через «настройки» сверху.\n\nздесь можно общаться с моделью с сохранением контекста или сгенерировать новый виджет в стиле Apertura."
-        } else {
-            "спроси что угодно — или опиши виджет, который хочешь добавить на экран. тап по ответу копирует текст."
-        }
+        val initialGreeting = if (aiCfg.apiKey.isBlank()) L10n.aiGreetingNoKey else L10n.aiGreetingReady
 
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1066,7 +1133,7 @@ class WidgetRenderer(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         val clearBtn = TextView(context).apply {
-            text = "очистить"
+            text = L10n.clear
             Ds.applyLabel(this, appearance, palette.inkMuted)
             minimumHeight = dp(Ds.TOUCH_MIN_DP)
             gravity = Gravity.CENTER_VERTICAL
@@ -1074,7 +1141,7 @@ class WidgetRenderer(
         }
         header.addView(clearBtn)
         header.addView(TextView(context).apply {
-            text = "настройки"
+            text = L10n.settings
             Ds.applyLabel(this, appearance, palette.inkPrimary)
             minimumHeight = dp(Ds.TOUCH_MIN_DP)
             gravity = Gravity.CENTER_VERTICAL
@@ -1131,7 +1198,17 @@ class WidgetRenderer(
 
         var animateLastReply = false
         var typingJob: kotlinx.coroutines.Job? = null
+        var viewDetached = false
+        var autoFollowScroll = true
+        scroll.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+            if (scrollY < oldScrollY && scroll.canScrollVertically(1)) {
+                autoFollowScroll = false
+            } else if (!scroll.canScrollVertically(1)) {
+                autoFollowScroll = true
+            }
+        }
         fun renderMessages(thinking: Boolean = false) {
+            if (viewDetached) return
             typingJob?.cancel()
             messagesBox.removeAllViews()
             if (aiChatHistory.isEmpty() && !thinking) {
@@ -1159,13 +1236,14 @@ class WidgetRenderer(
                             Haptics.tick(it)
                             val cm = context.getSystemService(ClipboardManager::class.java)
                             cm?.setPrimaryClip(ClipData.newPlainText("Apertura AI", msg.content))
-                            Toast.makeText(context, L10n.copied, Toast.LENGTH_SHORT).show()
+                            MetroNotice.show(L10n.copied)
                         }
                     }
                 }
                 messagesBox.addView(tv)
                 if (shouldAnimate) {
                     animateLastReply = false
+                    autoFollowScroll = true
                     val full = msg.content
                     typingJob = scope.launch(Dispatchers.Main) {
                         val step = when {
@@ -1174,10 +1252,14 @@ class WidgetRenderer(
                             else -> 2
                         }
                         var pos = 0
-                        while (pos < full.length) {
+                        while (pos < full.length && !viewDetached) {
                             pos = (pos + step).coerceAtMost(full.length)
                             tv.text = full.substring(0, pos)
-                            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                            if (autoFollowScroll) {
+                                scroll.post {
+                                    if (!viewDetached && autoFollowScroll) scroll.fullScroll(View.FOCUS_DOWN)
+                                }
+                            }
                             delay(14L)
                         }
                     }
@@ -1190,7 +1272,7 @@ class WidgetRenderer(
                     setPadding(0, dp(4), 0, dp(8))
                 })
             }
-            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+            scroll.post { if (!viewDetached) scroll.fullScroll(View.FOCUS_DOWN) }
         }
         renderMessages()
 
@@ -1201,7 +1283,7 @@ class WidgetRenderer(
         }
 
         val input = EditText(context).apply {
-            hint = "запрос к ai или идея виджета..."
+            hint = L10n.aiInputHint
             Ds.applyBody(this, appearance, palette.inkPrimary, 15f)
             setHintTextColor(palette.inkMuted)
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
@@ -1231,7 +1313,7 @@ class WidgetRenderer(
         }
 
         val genBtn = TextView(context).apply {
-            text = "создать виджет"
+            text = L10n.aiBuildWidget
             Ds.applyLabel(this, appearance, palette.inkSecondary, 13f)
             minimumHeight = dp(Ds.TOUCH_MIN_DP)
             gravity = Gravity.CENTER_VERTICAL
@@ -1239,7 +1321,7 @@ class WidgetRenderer(
         }
 
         val sendBtn = TextView(context).apply {
-            text = "отправить"
+            text = L10n.send
             Ds.applyLabel(this, appearance, palette.inkPrimary, 13f)
             minimumHeight = dp(Ds.TOUCH_MIN_DP)
             gravity = Gravity.CENTER_VERTICAL
@@ -1268,6 +1350,7 @@ class WidgetRenderer(
                 if (aiChatHistory.size > 40) {
                     aiChatHistory.subList(0, aiChatHistory.size - 40).clear()
                 }
+                if (viewDetached) return@launch
                 setBusy(false)
                 animateLastReply = true
                 renderMessages()
@@ -1286,13 +1369,13 @@ class WidgetRenderer(
             if (busy) return@setOnClickListener
             val prompt = input.text.toString().trim()
             if (prompt.isEmpty()) {
-                Toast.makeText(context, "опиши виджет в поле выше", Toast.LENGTH_SHORT).show()
+                MetroNotice.show(L10n.aiDescribeWidgetToast)
                 return@setOnClickListener
             }
             Haptics.confirm(it)
             input.setText("")
             setBusy(true)
-            aiChatHistory.add(ChatMessage("user", "виджет: $prompt"))
+            aiChatHistory.add(ChatMessage("user", "${L10n.t("виджет", "widget")}: $prompt"))
             renderMessages(thinking = true)
             scope.launch(Dispatchers.Main) {
                 val (cfg, apps) = withContext(Dispatchers.IO) {
@@ -1305,7 +1388,7 @@ class WidgetRenderer(
                     appearance,
                     installedApps = apps
                 )
-                setBusy(false)
+                if (!viewDetached) setBusy(false)
                 res.onSuccess { html ->
                     val created = WidgetItem(
                         title = prompt.take(24),
@@ -1316,25 +1399,30 @@ class WidgetRenderer(
                     store.upsertWidget(created)
                     Haptics.confirm(root)
                     aiChatHistory.add(ChatMessage("assistant", "✓ «${created.title}»"))
-                    renderMessages()
-                    Toast.makeText(context, L10n.aiWidgetReady, Toast.LENGTH_LONG).show()
+                    if (!viewDetached) renderMessages()
+                    MetroNotice.show(L10n.aiWidgetReady, longDuration = true)
                     onWidgetGenerated(created)
                 }.onFailure { err ->
                     aiChatHistory.add(ChatMessage("assistant", err.message ?: L10n.aiNoNetwork))
-                    renderMessages()
+                    if (!viewDetached) renderMessages()
                 }
             }
         }
 
         root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {
+                viewDetached = false
+                ViewCompat.requestApplyInsets(v)
                 val queued = pendingAiPrompt
                 if (queued != null) {
                     pendingAiPrompt = null
                     submitChatPrompt(queued)
                 }
             }
-            override fun onViewDetachedFromWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) {
+                viewDetached = true
+                typingJob?.cancel()
+            }
         })
 
         actions.addView(genBtn)
@@ -1371,8 +1459,9 @@ class WidgetRenderer(
             safeBottomPx = cssSafeBottom
         )
 
-        var webViewRef: WebView? = null
+        val webViewRef = AtomicReference<WebView?>(null)
         val webView = WebView(context).apply {
+            tag = webViewRef
             setBackgroundColor(Color.TRANSPARENT)
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
@@ -1387,12 +1476,12 @@ class WidgetRenderer(
             }
             webChromeClient = object : WebChromeClient() {
                 override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                    result?.confirm()
+                    runCatching { result?.confirm() }
                     return true
                 }
 
                 override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                    result?.confirm()
+                    runCatching { result?.cancel() }
                     return true
                 }
 
@@ -1405,23 +1494,23 @@ class WidgetRenderer(
                 ): Boolean {
                     val handler = onJsPromptRequest
                     if (handler != null && result != null) {
-                        handler(message ?: "ввод", defaultValue ?: "") { value ->
-                            if (value != null) result.confirm(value) else result.cancel()
+                        handler(message ?: L10n.t("ввод", "input"), defaultValue ?: "") { value ->
+                            runCatching {
+                                if (value != null) result.confirm(value) else result.cancel()
+                            }
                         }
                         return true
                     }
-                    result?.cancel()
+                    runCatching { result?.cancel() }
                     return true
                 }
             }
             webViewClient = WidgetDesignBridge.createAssetInterceptor(context, appearance)
-            val bridge = DrdJsBridge(context, item.id, store, appRepo, aiClient, scope) { webViewRef }
+            val bridge = DrdJsBridge(context, item.id, store, appRepo, aiClient, scope) { webViewRef.get() }
             addJavascriptInterface(bridge, "DRD")
             if (!isPreview) {
                 setOnLongClickListener {
-                    Haptics.longPress(it)
-                    onEditWidget(item)
-                    true
+                    triggerWidgetLongPress(it, item, isMini)
                 }
                 if (item.tapAppPackage.isNotBlank()) {
                     val tapDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
@@ -1445,7 +1534,7 @@ class WidgetRenderer(
                 null
             )
         }
-        webViewRef = webView
+        webViewRef.set(webView)
 
         wrapper.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) { webView.onResume() }
@@ -1467,7 +1556,45 @@ class WidgetRenderer(
         appearance: AppearanceConfig,
         palette: ResolvedPalette
     ): View {
-        val frame = FrameLayout(context).apply {
+        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+        val lpHandler = Handler(Looper.getMainLooper())
+        val frame = object : FrameLayout(context) {
+            private var downX = 0f
+            private var downY = 0f
+            private var longPressFired = false
+            private val longPressRunnable = Runnable {
+                longPressFired = true
+                triggerWidgetLongPress(this, item, isCompact)
+            }
+
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                if (isPreview) return false
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.rawX
+                        downY = ev.rawY
+                        longPressFired = false
+                        lpHandler.removeCallbacks(longPressRunnable)
+                        lpHandler.postDelayed(longPressRunnable, longPressTimeout)
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (abs(ev.rawX - downX) > touchSlop || abs(ev.rawY - downY) > touchSlop) {
+                            lpHandler.removeCallbacks(longPressRunnable)
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        lpHandler.removeCallbacks(longPressRunnable)
+                    }
+                }
+                return longPressFired
+            }
+
+            override fun onDetachedFromWindow() {
+                lpHandler.removeCallbacks(longPressRunnable)
+                super.onDetachedFromWindow()
+            }
+        }.apply {
             if (isCompact) {
                 Ds.applySurface(this, appearance.surfaceStyle, palette, Ds.RADIUS_CARD_DP)
             } else {
@@ -1485,12 +1612,15 @@ class WidgetRenderer(
         } else null
 
         if (info != null && host != null) {
-            val hostView = runCatching {
+            val hostView = systemHostViews[item.appWidgetId] ?: runCatching {
                 host.createView(context.applicationContext, item.appWidgetId, info).apply {
                     setAppWidget(item.appWidgetId, info)
                 }
-            }.getOrNull()
+            }.getOrNull()?.also { created ->
+                systemHostViews[item.appWidgetId] = created
+            }
             if (hostView != null) {
+                (hostView.parent as? ViewGroup)?.removeView(hostView)
                 frame.addView(
                     hostView,
                     FrameLayout.LayoutParams(
@@ -1498,17 +1628,32 @@ class WidgetRenderer(
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 )
-                frame.post {
-                    val wDp = ((frame.width - frame.paddingLeft - frame.paddingRight) / density).toInt().coerceAtLeast(60)
-                    val hDp = ((frame.height - frame.paddingTop - frame.paddingBottom) / density).toInt().coerceAtLeast(60)
-                    runCatching { hostView.updateAppWidgetSize(null, wDp, hDp, wDp, hDp) }
+                val widgetId = item.appWidgetId
+                fun applyHostSize() {
+                    val innerW = frame.width - frame.paddingLeft - frame.paddingRight
+                    val innerH = frame.height - frame.paddingTop - frame.paddingBottom
+                    if (innerW <= 0 || innerH <= 0) return
+                    val wDp = (innerW / density).toInt().coerceAtLeast(48)
+                    val hDp = (innerH / density).toInt().coerceAtLeast(48)
+                    val nextSize = wDp to hDp
+                    if (systemHostSizes[widgetId] == nextSize) return
+                    systemHostSizes[widgetId] = nextSize
+                    runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            hostView.updateAppWidgetSize(Bundle(), listOf(SizeF(wDp.toFloat(), hDp.toFloat())))
+                        } else {
+                            hostView.updateAppWidgetSize(null, wDp, hDp, wDp, hDp)
+                        }
+                    }
                 }
+                frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyHostSize() }
+                frame.post { applyHostSize() }
                 return frame
             }
         }
 
         frame.addView(TextView(context).apply {
-            text = if (item.appWidgetId >= 0) item.title.ifBlank { "системный виджет" } else "тапни — выбери системный виджет"
+            text = if (item.appWidgetId >= 0) item.title.ifBlank { L10n.kindLabel(WidgetKind.SYSTEM_WIDGET) } else L10n.sysWidgetPlaceholder
             Ds.applyLabel(this, appearance, palette.inkMuted, if (isCompact) 12f else 15f)
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(12), dp(12), dp(12))
@@ -1591,11 +1736,15 @@ class WidgetRenderer(
                 setPadding(dp(12), dp(10), dp(12), dp(10))
             }
             inner.addView(TextView(context).apply {
-                text = item.title.trim().ifBlank { "папка" }
+                text = item.title.trim().ifBlank { L10n.folderDefault }
                 Ds.applyTitle(this, appearance, palette.inkPrimary, 17f * scale.coerceIn(0.75f, 1.5f))
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
-                gravity = hGrav
+                gravity = Gravity.CENTER_VERTICAL or hGrav
+                FolderIconLibrary.createDrawable(context, item.folderIcon, iconTint, 18)?.let { icon ->
+                    compoundDrawablePadding = dp(8)
+                    setCompoundDrawablesRelative(icon, null, null, null)
+                }
                 applyAdaptiveShadow(appearance, palette)
             })
             inner.addView(TextView(context).apply {
@@ -1633,14 +1782,12 @@ class WidgetRenderer(
             if (!isPreview) {
                 setOnClickListener { openFolderOrEdit(it) }
                 setOnLongClickListener {
-                    Haptics.longPress(it)
-                    onEditWidget(item)
-                    true
+                    triggerWidgetLongPress(it, item, isCompact)
                 }
             }
         }
 
-        val folderTitle = item.title.trim().ifBlank { "папка" }
+        val folderTitle = item.title.trim().ifBlank { L10n.folderDefault }
         col.addView(TextView(context).apply {
             text = if (isCompact && item.folderExpandable) "$folderTitle  /${resolvedEntries.size}  ↗" else "$folderTitle  /${resolvedEntries.size}"
             Ds.applyMicro(this, appearance, palette.inkMuted)
@@ -1648,6 +1795,10 @@ class WidgetRenderer(
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER_VERTICAL or hGrav
+            FolderIconLibrary.createDrawable(context, item.folderIcon, iconTint, if (isCompact) 14 else 16)?.let { icon ->
+                compoundDrawablePadding = dp(6)
+                setCompoundDrawablesRelative(icon, null, null, null)
+            }
             setPadding(0, 0, 0, dp(if (isCompact) 6 else 10))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1657,16 +1808,14 @@ class WidgetRenderer(
             if (!isPreview) {
                 setOnClickListener { openFolderOrEdit(it) }
                 setOnLongClickListener {
-                    Haptics.longPress(it)
-                    onEditWidget(item)
-                    true
+                    triggerWidgetLongPress(it, item, isCompact)
                 }
             }
         })
 
         if (resolvedEntries.isEmpty()) {
             col.addView(TextView(context).apply {
-                text = "тапни — выбери приложения"
+                text = L10n.appGridPlaceholder
                 Ds.applyBody(this, appearance, palette.inkMuted, 14f)
                 gravity = hGrav
             })
@@ -1710,9 +1859,7 @@ class WidgetRenderer(
                         }
                     }
                     setOnLongClickListener {
-                        Haptics.longPress(it)
-                        onEditWidget(item)
-                        true
+                        triggerWidgetLongPress(it, item, isCompact)
                     }
                 }
             }
@@ -1753,18 +1900,48 @@ class WidgetRenderer(
 
             if (remaining > 0 && !isPreview) {
                 col.addView(TextView(context).apply {
-                    text = "+$remaining ещё →"
+                    text = "+$remaining ${L10n.moreLabel} →"
                     Ds.applyMicro(this, appearance, palette.accent)
                     textSize = 11f
                     gravity = Gravity.CENTER_VERTICAL or hGrav
                     setPadding(0, dp(4), 0, dp(2))
                     setOnClickListener { openFolderOrEdit(it) }
+                    setOnLongClickListener { triggerWidgetLongPress(it, item, isCompact) }
                 })
             }
         }
 
         if (!isCompact) {
-            val scroll = ScrollView(context).apply {
+            val gridTouchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+            val scroll = object : ScrollView(context) {
+                private var downX = 0f
+                private var downY = 0f
+                override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                    val canScroll = canScrollVertically(1) || canScrollVertically(-1)
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downX = ev.x
+                            downY = ev.y
+                            if (canScroll) parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val dx = abs(ev.x - downX)
+                            val dy = ev.y - downY
+                            val absDy = abs(dy)
+                            if (dx > gridTouchSlop && dx > absDy * 1.2f) {
+                                parent?.requestDisallowInterceptTouchEvent(false)
+                            } else if (absDy > gridTouchSlop && canScroll) {
+                                val dir = if (dy < 0f) 1 else -1
+                                parent?.requestDisallowInterceptTouchEvent(canScrollVertically(dir))
+                            }
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            parent?.requestDisallowInterceptTouchEvent(false)
+                        }
+                    }
+                    return super.dispatchTouchEvent(ev)
+                }
+            }.apply {
                 isVerticalScrollBarEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
                 isFillViewport = true
@@ -1845,6 +2022,7 @@ class WidgetRenderer(
                     Haptics.tick(it)
                     onTap()
                 }
+                setOnLongClickListener { triggerWidgetLongPress(it, item, isCompact) }
             }
         }
 
@@ -1974,6 +2152,7 @@ class WidgetRenderer(
                 Haptics.tick(it)
                 launchGoogleSearch()
             }
+            bar.setOnLongClickListener { triggerWidgetLongPress(it, item, isCompact) }
         }
 
         root.addView(
@@ -1998,10 +2177,11 @@ class WidgetRenderer(
         val scale = item.scale.coerceIn(0.50f, 2.20f)
         val hGrav = horizontalGravity(item.align)
         val isTiny = isCompact && item.effectiveCols <= 2 && item.effectiveRows <= 1
+        val isNarrow = isCompact && item.effectiveCols == 1
         val showForecast = !isCompact || (item.effectiveCols >= 3 && item.effectiveRows >= 2) || item.effectiveRows >= 3
 
         val tempView = TextView(context).apply {
-            val baseSp = if (isTiny) 24f else if (isCompact) 32f else if (isPreview) 40f else 62f
+            val baseSp = if (isNarrow) 20f else if (isTiny) 24f else if (isCompact) 32f else if (isPreview) 40f else 62f
             if (isCompact) Ds.applyMetric(this, appearance, palette.inkPrimary, baseSp * scale)
             else Ds.applyDisplay(this, appearance, palette.inkPrimary, baseSp * scale)
             gravity = hGrav
@@ -2118,7 +2298,7 @@ class WidgetRenderer(
             }
             if (!force && repo.isFresh(cached)) return
             scope.launch {
-                val cityLabel = item.weatherCity.ifBlank { if (item.weatherUseLocation) "рядом" else "погода" }
+                val cityLabel = item.weatherCity.ifBlank { if (item.weatherUseLocation) L10n.weatherNearby else L10n.weatherDefault }
                 repo.fetchWeather(cacheKey, coords.first, coords.second, cityLabel)
                     .onSuccess { bindSnapshot(it) }
                     .onFailure {
@@ -2134,8 +2314,15 @@ class WidgetRenderer(
         root.setOnClickListener {
             Haptics.tick(it)
             if (launchCustomTapApp(item)) return@setOnClickListener
-            if (!hasCoords && !item.weatherUseLocation) {
-                onEditWidget(item)
+            val hasLoc = item.weatherUseLocation && repo?.getLastKnownCoordinates() != null
+            if (!hasCoords && !hasLoc) {
+                if (item.weatherUseLocation && repo != null && !repo.hasLocationPermission() && onRequestLocation != null) {
+                    onRequestLocation.invoke { granted ->
+                        if (granted) refreshWeather(force = true) else onEditWidget(item)
+                    }
+                } else {
+                    onEditWidget(item)
+                }
             } else {
                 refreshWeather(force = true)
             }

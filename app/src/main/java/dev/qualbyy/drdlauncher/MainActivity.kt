@@ -14,8 +14,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.LauncherApps
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
@@ -44,10 +46,10 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -80,9 +82,11 @@ import dev.qualbyy.drdlauncher.data.WidgetSpan
 import dev.qualbyy.drdlauncher.ui.AlphabetScrubberView
 import dev.qualbyy.drdlauncher.ui.AppIconManager
 import dev.qualbyy.drdlauncher.ui.Ds
+import dev.qualbyy.drdlauncher.ui.FolderIconLibrary
 import dev.qualbyy.drdlauncher.ui.FontManager
 import dev.qualbyy.drdlauncher.ui.Haptics
 import dev.qualbyy.drdlauncher.ui.L10n
+import dev.qualbyy.drdlauncher.ui.MetroNotice
 import dev.qualbyy.drdlauncher.ui.MinimalDepthTransformer
 import dev.qualbyy.drdlauncher.ui.OnboardingFlow
 import dev.qualbyy.drdlauncher.ui.OverlaySheetHost
@@ -151,11 +155,15 @@ class MainActivity : AppCompatActivity() {
     private var loadedWallpaperPath = ""
     private var loadedWallpaperMtime = -1L
     private var editingWidgetId: String? = null
+    private var editingPinnedKey: String? = null
     private var pendingDeleteWidgetId: String? = null
     private var widgetEditBar: View? = null
+    private var isDraggingWidget = false
+    private var activeDropIndicator: View? = null
+    private var drawerSpring: SpringAnimation? = null
 
     /** Live references to Home pinned-app TextViews for zero-flicker notification badge updates. */
-    private val pinnedLabelViews = mutableMapOf<String, Triple<TextView, String, Boolean>>()
+    private val pinnedLabelViews = mutableMapOf<String, MutableList<Triple<TextView, String, Boolean>>>()
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -175,6 +183,7 @@ class MainActivity : AppCompatActivity() {
     // Activity-level gesture tracking so Home swipes work even over clickable widgets & apps
     private var gestureDownX = 0f
     private var gestureDownY = 0f
+    private var activeGesturePointerId = MotionEvent.INVALID_POINTER_ID
     private var trackingHomeGesture = false
     private var trackingDrawerClose = false
     private var gestureTriggered = false
@@ -223,12 +232,10 @@ class MainActivity : AppCompatActivity() {
         val html = pendingExportHtmlContent
         pendingExportHtmlContent = null
         if (uri != null && html != null) {
-            val ok = store.writeTextToUri(uri, html)
-            Toast.makeText(
-                this,
-                if (ok) "виджет экспортирован" else "не удалось сохранить .html",
-                Toast.LENGTH_SHORT
-            ).show()
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { store.writeTextToUri(uri, html) }
+                MetroNotice.show(if (ok) L10n.toastExportedHtml else L10n.toastExportHtmlFail)
+            }
         }
     }
 
@@ -236,12 +243,10 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri != null) {
-            val ok = store.writeTextToUri(uri, store.exportBackupJson())
-            Toast.makeText(
-                this,
-                if (ok) "бэкап сохранён" else "не удалось сохранить файл",
-                Toast.LENGTH_SHORT
-            ).show()
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { store.writeTextToUri(uri, store.exportBackupJson()) }
+                MetroNotice.show(if (ok) L10n.toastBackupSaved else L10n.toastSaveFail)
+            }
         }
     }
 
@@ -299,47 +304,51 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchSystemWidgetPicker(onPicked: (Int, String) -> Unit) {
-        val pm = packageManager
-        val providers = runCatching { appWidgetManager.installedProviders }.getOrDefault(emptyList())
-            .map { info ->
-                val appLabel = runCatching {
-                    pm.getApplicationLabel(pm.getApplicationInfo(info.provider.packageName, 0)).toString()
-                }.getOrDefault(info.provider.packageName)
-                val widgetLabel = runCatching { info.loadLabel(pm) }.getOrNull().orEmpty()
-                val title = if (widgetLabel.isNotBlank() && !widgetLabel.equals(appLabel, ignoreCase = true)) {
-                    "$appLabel · $widgetLabel"
-                } else {
-                    appLabel
-                }
-                title to info
+        scope.launch {
+            val providers = withContext(Dispatchers.IO) {
+                val pm = packageManager
+                runCatching { appWidgetManager.installedProviders }.getOrDefault(emptyList())
+                    .map { info ->
+                        val appLabel = runCatching {
+                            pm.getApplicationLabel(pm.getApplicationInfo(info.provider.packageName, 0)).toString()
+                        }.getOrDefault(info.provider.packageName)
+                        val widgetLabel = runCatching { info.loadLabel(pm) }.getOrNull().orEmpty()
+                        val title = if (widgetLabel.isNotBlank() && !widgetLabel.equals(appLabel, ignoreCase = true)) {
+                            "$appLabel · $widgetLabel"
+                        } else {
+                            appLabel
+                        }
+                        title to info
+                    }
+                    .sortedBy { it.first.lowercase() }
             }
-            .sortedBy { it.first.lowercase() }
 
-        if (providers.isEmpty()) {
-            Toast.makeText(this, "системных виджетов не найдено", Toast.LENGTH_SHORT).show()
-            return
-        }
+            if (providers.isEmpty()) {
+                MetroNotice.show(L10n.toastNoSysWidgets)
+                return@launch
+            }
 
-        sheetHost.showSystemWidgetPickerSheet(store, providers) { info, label ->
-            val id = appWidgetHost.allocateAppWidgetId()
-            pendingSystemWidgetCallback = onPicked
-            pendingSystemWidgetId = id
-            pendingSystemWidgetLabel = label
-            pendingSystemWidgetInfo = info
+            sheetHost.showSystemWidgetPickerSheet(store, providers) { info, label ->
+                val id = appWidgetHost.allocateAppWidgetId()
+                pendingSystemWidgetCallback = onPicked
+                pendingSystemWidgetId = id
+                pendingSystemWidgetLabel = label
+                pendingSystemWidgetInfo = info
 
-            val allowed = runCatching { appWidgetManager.bindAppWidgetIdIfAllowed(id, info.provider) }
-                .getOrDefault(false)
-            if (allowed) {
-                finishSystemWidgetBind(id, info, label)
-            } else {
-                val bindIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND).apply {
-                    putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
-                    putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
-                }
-                runCatching { bindAppWidgetLauncher.launch(bindIntent) }.onFailure {
-                    runCatching { appWidgetHost.deleteAppWidgetId(id) }
-                    clearPendingSystemWidget()
-                    Toast.makeText(this, "не удалось привязать виджет", Toast.LENGTH_SHORT).show()
+                val allowed = runCatching { appWidgetManager.bindAppWidgetIdIfAllowed(id, info.provider) }
+                    .getOrDefault(false)
+                if (allowed) {
+                    finishSystemWidgetBind(id, info, label)
+                } else {
+                    val bindIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND).apply {
+                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
+                    }
+                    runCatching { bindAppWidgetLauncher.launch(bindIntent) }.onFailure {
+                        runCatching { appWidgetHost.deleteAppWidgetId(id) }
+                        clearPendingSystemWidget()
+                        MetroNotice.show(L10n.toastBindWidgetFail)
+                    }
                 }
             }
         }
@@ -383,6 +392,13 @@ class MainActivity : AppCompatActivity() {
         scrubberPreview = findViewById(R.id.scrubberPreview)
         onboardingContainer = findViewById(R.id.onboardingContainer)
 
+        MetroNotice.attach(
+            rootContainer = rootContainer,
+            paletteProvider = { WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), store.getAppearance()) },
+            appearanceProvider = { store.getAppearance() },
+            safeTopProvider = { safeTopPx }
+        )
+
         val sheetSurface = SheetSurface(this, findViewById(R.id.sheetContainer)) { active ->
             sheetBlurActive = active
             syncBackdropBlur()
@@ -411,7 +427,8 @@ class MainActivity : AppCompatActivity() {
                     scope = scope,
                     onLaunchApp = { app -> launchAppEntry(app) },
                     onLongClickApp = { app -> openAppActions(app, fromDrawer = false) },
-                    onEditWidget = { openWidgetStudio(item) }
+                    onEditWidget = { openWidgetStudio(item) },
+                    onChanged = { refreshHomePageOnly() }
                 )
             },
             appWidgetHost = appWidgetHost,
@@ -421,6 +438,7 @@ class MainActivity : AppCompatActivity() {
             },
             iconManager = iconManager,
             weatherRepo = weatherRepo,
+            onRequestLocation = ::requestCoarseLocation,
             onLongPressCompactWidget = { item ->
                 editingWidgetId = item.id
                 pendingDeleteWidgetId = null
@@ -465,6 +483,7 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         if (handlePinShortcutIntent(intent)) return
         if (onboardingContainer.visibility == View.VISIBLE) return
+        clearWidgetEditMode()
         if (sheetHost.isOpen) sheetHost.dismiss()
         if (drawerOpen) toggleDrawer(false)
         // Only jump back to page 0 if the launcher was already in foreground (repeat Home tap).
@@ -498,7 +517,7 @@ class MainActivity : AppCompatActivity() {
         }
         applyAppTransforms(rawApps)
         rebuildPages()
-        Toast.makeText(this, "ярлык «$label» добавлен", Toast.LENGTH_SHORT).show()
+        MetroNotice.show("${L10n.toastShortcutAdded}: «$label»")
         return true
     }
 
@@ -530,12 +549,14 @@ class MainActivity : AppCompatActivity() {
             },
             onPickCustomIcon = { onPicked ->
                 launchPhotoPicker { uri ->
-                    val path = store.importIconPng(uri, app.key)
-                    if (path != null) {
-                        iconManager.invalidateCache()
-                        onPicked(path)
-                    } else {
-                        Toast.makeText(this, "не удалось импортировать иконку", Toast.LENGTH_SHORT).show()
+                    scope.launch {
+                        val path = withContext(Dispatchers.IO) { store.importIconPng(uri, app.key) }
+                        if (path != null) {
+                            iconManager.invalidateCache()
+                            onPicked(path)
+                        } else {
+                            MetroNotice.show(L10n.toastIconFail)
+                        }
                     }
                 }
             },
@@ -549,6 +570,16 @@ class MainActivity : AppCompatActivity() {
                     runCatching { startActivity(appRepo.buildUninstallIntent(app)) }
                 }
             },
+            onStartDragReorder = if (!fromDrawer && pinned) {
+                {
+                    val pinKey = if (app.key in pinnedKeys) app.key else app.packageName
+                    editingWidgetId = null
+                    pendingDeleteWidgetId = null
+                    editingPinnedKey = pinKey
+                    refreshHomePageOnly()
+                    syncPinnedReorderBar()
+                }
+            } else null,
             onAppDetails = {
                 runCatching {
                     startActivity(
@@ -592,9 +623,19 @@ class MainActivity : AppCompatActivity() {
         isResumed = true
         applyFullscreen()
         refreshPinnedBadgesInPlace()
+        sheetHost.onHostResume()
         if (rawApps.isEmpty()) {
             refreshAppsAsync(rebuildHome = true)
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val appearance = store.getAppearance()
+        L10n.apply(appearance.language)
+        WallpaperThemeEngine.invalidateCache()
+        applyFullscreen()
+        rebuildPages()
     }
 
     override fun onPause() {
@@ -611,7 +652,12 @@ class MainActivity : AppCompatActivity() {
                 addAction(Intent.ACTION_PACKAGE_REPLACED)
                 addDataScheme("package")
             }
-            registerReceiver(packageReceiver, filter)
+            ContextCompat.registerReceiver(
+                this,
+                packageReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
         }
         runCatching {
             WallpaperManager.getInstance(this)
@@ -633,43 +679,62 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isPointInsideView(view: View, rawX: Float, rawY: Float): Boolean {
+        if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return false
+        view.getLocationOnScreen(hitLocation)
+        val left = hitLocation[0].toFloat()
+        val top = hitLocation[1].toFloat()
+        return rawX >= left && rawX <= left + view.width && rawY >= top && rawY <= top + view.height
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         val inOnboarding = onboardingContainer.visibility == View.VISIBLE
-        if (inOnboarding || sheetHost.isOpen) {
+        if (inOnboarding || sheetHost.isOpen || editingWidgetId != null || editingPinnedKey != null || isDraggingWidget) {
             trackingHomeGesture = false
             trackingDrawerClose = false
+            activeGesturePointerId = MotionEvent.INVALID_POINTER_ID
             return super.dispatchTouchEvent(ev)
         }
 
         val screenW = resources.displayMetrics.widthPixels.toFloat()
         val screenH = resources.displayMetrics.heightPixels.toFloat()
         val sideDeadZone = dp(20).toFloat()
-        val scrubberDeadZone = dp(58).toFloat()
+        val scrubberDeadZone = if (alphabetScrubber.visibility == View.VISIBLE) dp(58).toFloat() else sideDeadZone
         val bottomDeadZone = dp(24).toFloat()
 
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                activeGesturePointerId = ev.getPointerId(0)
                 gestureDownX = ev.rawX
                 gestureDownY = ev.rawY
                 gestureTriggered = false
                 val safeArea = ev.rawX in sideDeadZone..(screenW - sideDeadZone) &&
                     ev.rawY < screenH - bottomDeadZone
                 val drawerSafeArea = ev.rawX in sideDeadZone..(screenW - scrubberDeadZone) &&
-                    ev.rawY < screenH - bottomDeadZone
-                val overScrollableHomeList = !drawerOpen &&
+                    ev.rawY < screenH - bottomDeadZone &&
+                    !isPointInsideView(searchInput, ev.rawX, ev.rawY)
+                val overInteractiveHomeView = !drawerOpen &&
                     viewPager.currentItem == 0 &&
-                    cachedScrollDirection == ScrollDirection.HORIZONTAL &&
                     findScrollableViewUnder(viewPager, ev.rawX, ev.rawY) != null
-                trackingHomeGesture = !drawerOpen && viewPager.currentItem == 0 && safeArea && !overScrollableHomeList
+                trackingHomeGesture = !drawerOpen && viewPager.currentItem == 0 && safeArea && !overInteractiveHomeView
                 trackingDrawerClose = drawerOpen && !appListView.canScrollVertically(-1) && drawerSafeArea
             }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                trackingHomeGesture = false
+                trackingDrawerClose = false
+                activeGesturePointerId = MotionEvent.INVALID_POINTER_ID
+            }
             MotionEvent.ACTION_MOVE -> {
-                if (!gestureTriggered) {
+                if (!gestureTriggered && activeGesturePointerId != MotionEvent.INVALID_POINTER_ID &&
+                    ev.findPointerIndex(activeGesturePointerId) >= 0
+                ) {
                     val dx = ev.rawX - gestureDownX
                     val dy = ev.rawY - gestureDownY
                     val threshold = dp(44).toFloat()
 
-                    if (trackingDrawerClose && dy > threshold * 1.3f && abs(dy) > abs(dx) * 1.4f) {
+                    if (trackingDrawerClose && !appListView.canScrollVertically(-1) &&
+                        dy > threshold * 1.3f && abs(dy) > abs(dx) * 1.4f
+                    ) {
                         gestureTriggered = true
                         trackingDrawerClose = false
                         cancelChildTouches(ev)
@@ -705,7 +770,11 @@ class MainActivity : AppCompatActivity() {
                                     toggleDrawer(true)
                                 } else {
                                     Haptics.tick(viewPager)
-                                    openCommandMenu()
+                                    if (cachedSwipeDownAction == SwipeDownAction.NOTIFICATIONS) {
+                                        expandNotificationShade()
+                                    } else {
+                                        openCommandMenu()
+                                    }
                                 }
                                 return true
                             }
@@ -716,6 +785,7 @@ class MainActivity : AppCompatActivity() {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 trackingHomeGesture = false
                 trackingDrawerClose = false
+                activeGesturePointerId = MotionEvent.INVALID_POINTER_ID
                 if (gestureTriggered) {
                     gestureTriggered = false
                     return true
@@ -760,8 +830,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (view !== viewPager && view.parent !is ViewPager2 &&
-            (view is ScrollView || view is RecyclerView || view is android.webkit.WebView || view is android.widget.AbsListView) &&
-            (view.canScrollVertically(1) || view.canScrollVertically(-1))
+            (
+                ((view is ScrollView || view is RecyclerView || view is android.widget.AbsListView) &&
+                    (view.canScrollVertically(1) || view.canScrollVertically(-1))) ||
+                    (view is android.webkit.WebView && (view.canScrollVertically(1) || view.canScrollVertically(-1) || view.canScrollHorizontally(1) || view.canScrollHorizontally(-1)))
+                )
         ) {
             return view
         }
@@ -770,6 +843,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        MetroNotice.detach()
+        renderer.clearSystemWidgets()
         renderer.destroyWebViews(viewPager)
         AperturaNotificationService.removeListener(notificationListener)
         appRepo.unregisterLauncherCallback()
@@ -929,36 +1004,48 @@ class MainActivity : AppCompatActivity() {
 
     private fun importBackup() {
         launchTextFilePicker { uri ->
-            val raw = store.readTextFromUri(uri)
-            if (raw == null) {
-                Toast.makeText(this, "не удалось прочитать файл", Toast.LENGTH_SHORT).show()
-                return@launchTextFilePicker
-            }
-            store.importBackupJson(raw).onSuccess {
-                val restoredAppearance = store.getAppearance()
-                L10n.apply(restoredAppearance.language)
-                Haptics.strength = restoredAppearance.hapticStrength
-                WallpaperThemeEngine.invalidateCache()
-                applyAppTransforms(rawApps)
-                applyWallpaper()
-                applyFullscreen()
-                syncBackdropBlur()
-                rebuildPages()
-                sheetHost.dismiss()
-                Toast.makeText(this, "бэкап восстановлен", Toast.LENGTH_SHORT).show()
-            }.onFailure { err ->
-                Toast.makeText(this, "ошибка бэкапа: ${err.message}", Toast.LENGTH_LONG).show()
+            scope.launch {
+                val raw = withContext(Dispatchers.IO) { store.readTextFromUri(uri) }
+                if (raw == null) {
+                    MetroNotice.show(L10n.toastReadFail)
+                    return@launch
+                }
+                val oldSysIds = store.getWidgets()
+                    .filter { it.kind == WidgetKind.SYSTEM_WIDGET && it.appWidgetId >= 0 }
+                    .map { it.appWidgetId }
+                val res = withContext(Dispatchers.IO) { store.importBackupJson(raw) }
+                res.onSuccess {
+                    oldSysIds.forEach { id ->
+                        renderer.releaseSystemWidget(id)
+                        runCatching { appWidgetHost.deleteAppWidgetId(id) }
+                    }
+                    val restoredAppearance = store.getAppearance()
+                    L10n.apply(restoredAppearance.language)
+                    Haptics.strength = restoredAppearance.hapticStrength
+                    WallpaperThemeEngine.invalidateCache()
+                    applyAppTransforms(rawApps)
+                    applyWallpaper()
+                    applyFullscreen()
+                    syncBackdropBlur()
+                    rebuildPages()
+                    sheetHost.dismiss()
+                    MetroNotice.show(L10n.toastBackupRestored)
+                }.onFailure { err ->
+                    MetroNotice.show("${L10n.toastBackupError}: ${err.message}", longDuration = true)
+                }
             }
         }
     }
 
     private fun launchOnboarding() {
+        clearWidgetEditMode()
         onboardingBlurActive = true
         syncBackdropBlur()
         val flow = OnboardingFlow(
             context = this,
             container = onboardingContainer,
             store = store,
+            scope = scope,
             appsProvider = { allApps },
             onPickPhoto = ::launchPhotoPicker,
             onPickFont = ::launchFontPicker,
@@ -978,12 +1065,235 @@ class MainActivity : AppCompatActivity() {
         flow.start(safeTopPx, safeBottomPx)
     }
 
+    private fun clearActiveDropIndicator() {
+        activeDropIndicator?.let { rootContainer.removeView(it) }
+        activeDropIndicator = null
+    }
+
     private fun clearWidgetEditMode() {
-        if (editingWidgetId == null && widgetEditBar == null) return
+        clearActiveDropIndicator()
+        isDraggingWidget = false
+        viewPager.isUserInputEnabled = true
+        if (editingWidgetId == null && editingPinnedKey == null && widgetEditBar == null) return
         editingWidgetId = null
+        editingPinnedKey = null
         pendingDeleteWidgetId = null
         syncWidgetEditBar()
         if (viewPager.currentItem == 0) refreshHomePageOnly() else rebuildPages()
+    }
+
+    private fun syncPinnedReorderBar() {
+        widgetEditBar?.let { rootContainer.removeView(it) }
+        widgetEditBar = null
+        if (editingPinnedKey == null) return
+        val appearance = store.getAppearance()
+        val palette = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appearance)
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            setBackgroundColor(palette.sheetBg)
+            setPadding(dp(16), dp(10), dp(16), safeBottomPx + dp(12))
+            elevation = dp(12).toFloat()
+        }
+        bar.addView(TextView(this).apply {
+            text = L10n.t("перетащи приложение для сортировки", "drag an app to reorder", "arrastra una app para ordenar", "app zum sortieren ziehen", "glissez une app pour trier", "拖动应用进行排序")
+            Ds.applyMicro(this, appearance, palette.sheetInkSecondary)
+            textSize = 11.5f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        bar.addView(TextView(this).apply {
+            text = "✓ ${L10n.done}"
+            Ds.applyLabel(this, appearance, palette.accent, 13.5f)
+            minimumHeight = dp(44)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), 0, 0, 0)
+            setOnClickListener {
+                Haptics.tick(it)
+                clearWidgetEditMode()
+            }
+        })
+        rootContainer.addView(
+            bar,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        )
+        widgetEditBar = bar
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun wrapPinnedDragOverlay(
+        rowView: View,
+        app: AppEntry,
+        container: ViewGroup,
+        pinnedApps: List<AppEntry>,
+        myIndex: Int,
+        viewOffset: Int,
+        palette: ResolvedPalette
+    ): View {
+        val isActive = editingPinnedKey == app.key || editingPinnedKey == app.packageName
+        val holder = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(if (isActive) 0x22FFFFFF else 0x0CFFFFFF)
+                setStroke(dp(if (isActive) 2 else 1), if (isActive) palette.accent else palette.hairlineStrong)
+            }
+        }
+        holder.addView(
+            rowView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        val accentFill = (0x38 shl 24) or (palette.accent and 0x00FFFFFF)
+        val touchLayer = View(this)
+        holder.addView(
+            touchLayer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var dragging = false
+        var targetIndex = myIndex
+        var slotRects: List<Rect> = emptyList()
+        val slop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+
+        fun ensureDropIndicator(): View {
+            activeDropIndicator?.let { return it }
+            val v = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    setColor(accentFill)
+                    setStroke(dp(2), palette.accent)
+                }
+                elevation = dp(4).toFloat()
+            }
+            rootContainer.addView(v, FrameLayout.LayoutParams(1, 1))
+            activeDropIndicator = v
+            return v
+        }
+
+        fun captureSlotRects(): List<Rect> {
+            val rootLoc = IntArray(2)
+            rootContainer.getLocationOnScreen(rootLoc)
+            val childLoc = IntArray(2)
+            return List(pinnedApps.size) { i ->
+                val childIdx = viewOffset + i
+                if (childIdx in 0 until container.childCount) {
+                    val child = container.getChildAt(childIdx)
+                    child.getLocationOnScreen(childLoc)
+                    val l = childLoc[0] - rootLoc[0]
+                    val t = childLoc[1] - rootLoc[1]
+                    Rect(l, t, l + child.width, t + child.height)
+                } else Rect()
+            }
+        }
+
+        fun finishDragVisuals() {
+            clearActiveDropIndicator()
+            isDraggingWidget = false
+            viewPager.isUserInputEnabled = true
+            holder.translationX = 0f
+            holder.translationY = 0f
+            holder.translationZ = 0f
+            holder.elevation = 0f
+            holder.alpha = 1f
+        }
+
+        touchLayer.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    dragging = false
+                    targetIndex = myIndex
+                    slotRects = captureSlotRects()
+                    editingPinnedKey = app.key
+                    isDraggingWidget = true
+                    viewPager.isUserInputEnabled = false
+                    holder.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downRawX
+                    val dy = ev.rawY - downRawY
+                    if (!dragging && (abs(dx) > slop || abs(dy) > slop)) {
+                        dragging = true
+                        holder.elevation = dp(14).toFloat()
+                        holder.translationZ = dp(14).toFloat()
+                        holder.alpha = 0.88f
+                    }
+                    if (dragging) {
+                        holder.translationX = dx
+                        holder.translationY = dy
+                        val orig = slotRects.getOrNull(myIndex)
+                        if (orig != null && slotRects.isNotEmpty()) {
+                            val cx = orig.exactCenterX() + dx
+                            val cy = orig.exactCenterY() + dy
+                            var bestIdx = myIndex
+                            var bestDist = Float.MAX_VALUE
+                            for (i in slotRects.indices) {
+                                val r = slotRects[i]
+                                if (r.isEmpty) continue
+                                val d = (cx - r.exactCenterX()) * (cx - r.exactCenterX()) +
+                                    (cy - r.exactCenterY()) * (cy - r.exactCenterY())
+                                if (d < bestDist) {
+                                    bestDist = d
+                                    bestIdx = i
+                                }
+                            }
+                            if (bestIdx != targetIndex) {
+                                targetIndex = bestIdx
+                                Haptics.tick(holder)
+                            }
+                            val tr = slotRects[bestIdx]
+                            val ind = ensureDropIndicator()
+                            ind.layoutParams = FrameLayout.LayoutParams(tr.width(), tr.height()).apply {
+                                leftMargin = tr.left
+                                topMargin = tr.top
+                            }
+                            ind.requestLayout()
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    holder.parent?.requestDisallowInterceptTouchEvent(false)
+                    val wasDragging = dragging
+                    dragging = false
+                    val commitTarget = targetIndex
+                    finishDragVisuals()
+                    if (ev.actionMasked == MotionEvent.ACTION_UP &&
+                        wasDragging &&
+                        commitTarget != myIndex &&
+                        commitTarget in pinnedApps.indices
+                    ) {
+                        val currentPins = store.getPinnedPackages()
+                        val orderedKeys = pinnedApps.map { p ->
+                            if (p.key in currentPins) p.key else p.packageName
+                        }.toMutableList()
+                        val moved = orderedKeys.removeAt(myIndex)
+                        orderedKeys.add(commitTarget, moved)
+                        store.reorderPinned(orderedKeys)
+                        Haptics.confirm(holder)
+                        refreshHomePageOnly()
+                        syncPinnedReorderBar()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        return holder
     }
 
     private fun cycleWidgetDimensions(item: WidgetItem): Pair<Int, Int> {
@@ -1032,11 +1342,11 @@ class MainActivity : AppCompatActivity() {
         var downRawY = 0f
         var dragging = false
         var targetIndex = myIndex
-        var dropIndicator: View? = null
+        var slotRects: List<Rect> = emptyList()
         val slop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
 
         fun ensureDropIndicator(): View {
-            dropIndicator?.let { return it }
+            activeDropIndicator?.let { return it }
             val v = View(this).apply {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
@@ -1046,55 +1356,81 @@ class MainActivity : AppCompatActivity() {
                 elevation = dp(4).toFloat()
             }
             rootContainer.addView(v, FrameLayout.LayoutParams(1, 1))
-            dropIndicator = v
+            activeDropIndicator = v
             return v
         }
 
-        fun clearDropIndicator() {
-            dropIndicator?.let { rootContainer.removeView(it) }
-            dropIndicator = null
-        }
-
-        fun updateDropTarget(dragCenterX: Float, dragCenterY: Float) {
+        fun captureSlotRects(): List<Rect> {
             val rootLoc = IntArray(2)
             rootContainer.getLocationOnScreen(rootLoc)
             val childLoc = IntArray(2)
-            var bestIdx = myIndex
-            var bestDist = Float.MAX_VALUE
-            var bestLeft = 0
-            var bestTop = 0
-            var bestW = holder.width
-            var bestH = holder.height
-
             val count = minOf(grid.childCount, groupWidgets.size)
-            for (i in 0 until count) {
+            return List(count) { i ->
                 val child = grid.getChildAt(i)
                 child.getLocationOnScreen(childLoc)
-                val cx = childLoc[0] + child.width / 2f
-                val cy = childLoc[1] + child.height / 2f
-                val dx = dragCenterX - cx
-                val dy = dragCenterY - cy
+                val l = childLoc[0] - rootLoc[0]
+                val t = childLoc[1] - rootLoc[1]
+                Rect(l, t, l + child.width, t + child.height)
+            }
+        }
+
+        fun setGridClip(clip: Boolean) {
+            grid.clipChildren = clip
+            grid.clipToPadding = clip
+            (grid.parent as? ViewGroup)?.let { p ->
+                p.clipChildren = clip
+                p.clipToPadding = clip
+            }
+        }
+
+        fun updateDropTarget(dragCenterX: Float, dragCenterY: Float) {
+            if (slotRects.isEmpty()) return
+            var bestIdx = myIndex
+            var bestDist = Float.MAX_VALUE
+            for (i in slotRects.indices) {
+                val r = slotRects[i]
+                val dx = dragCenterX - r.exactCenterX()
+                val dy = dragCenterY - r.exactCenterY()
                 val d = dx * dx + dy * dy
                 if (d < bestDist) {
                     bestDist = d
                     bestIdx = i
-                    bestLeft = childLoc[0] - rootLoc[0]
-                    bestTop = childLoc[1] - rootLoc[1]
-                    bestW = child.width
-                    bestH = child.height
                 }
             }
             if (bestIdx != targetIndex) {
                 targetIndex = bestIdx
                 Haptics.tick(holder)
             }
+            val targetRect = slotRects[bestIdx]
             val ind = ensureDropIndicator()
-            ind.layoutParams = FrameLayout.LayoutParams(bestW, bestH).apply {
-                leftMargin = bestLeft
-                topMargin = bestTop
+            ind.layoutParams = FrameLayout.LayoutParams(targetRect.width(), targetRect.height()).apply {
+                leftMargin = targetRect.left
+                topMargin = targetRect.top
             }
             ind.requestLayout()
         }
+
+        fun finishDragVisuals() {
+            clearActiveDropIndicator()
+            isDraggingWidget = false
+            viewPager.isUserInputEnabled = true
+            setGridClip(true)
+            holder.translationX = 0f
+            holder.translationY = 0f
+            holder.translationZ = 0f
+            holder.elevation = 0f
+            holder.alpha = 1f
+        }
+
+        holder.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) {
+                if (dragging) {
+                    dragging = false
+                    finishDragVisuals()
+                }
+            }
+        })
 
         borderView.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
@@ -1103,6 +1439,9 @@ class MainActivity : AppCompatActivity() {
                     downRawY = ev.rawY
                     dragging = false
                     targetIndex = myIndex
+                    slotRects = captureSlotRects()
+                    isDraggingWidget = true
+                    viewPager.isUserInputEnabled = false
                     holder.parent?.requestDisallowInterceptTouchEvent(true)
                     true
                 }
@@ -1111,36 +1450,40 @@ class MainActivity : AppCompatActivity() {
                     val dy = ev.rawY - downRawY
                     if (!dragging && (abs(dx) > slop || abs(dy) > slop)) {
                         dragging = true
+                        setGridClip(false)
                         holder.elevation = dp(16).toFloat()
-                        holder.alpha = 0.85f
-                        holder.bringToFront()
+                        holder.translationZ = dp(16).toFloat()
+                        holder.alpha = 0.88f
                     }
                     if (dragging) {
                         holder.translationX = dx
                         holder.translationY = dy
-                        val loc = IntArray(2)
-                        holder.getLocationOnScreen(loc)
-                        updateDropTarget(loc[0] + holder.width / 2f, loc[1] + holder.height / 2f)
+                        val orig = slotRects.getOrNull(myIndex)
+                        if (orig != null) {
+                            updateDropTarget(orig.exactCenterX() + dx, orig.exactCenterY() + dy)
+                        }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     holder.parent?.requestDisallowInterceptTouchEvent(false)
-                    clearDropIndicator()
-                    holder.translationX = 0f
-                    holder.translationY = 0f
-                    holder.elevation = 0f
-                    holder.alpha = 1f
-                    if (dragging && targetIndex != myIndex && targetIndex in groupWidgets.indices) {
+                    val wasDragging = dragging
+                    dragging = false
+                    val commitTarget = targetIndex
+                    finishDragVisuals()
+                    if (ev.actionMasked == MotionEvent.ACTION_UP &&
+                        wasDragging &&
+                        commitTarget != myIndex &&
+                        commitTarget in groupWidgets.indices
+                    ) {
                         val ids = groupWidgets.map { it.id }.toMutableList()
                         val movedId = ids.removeAt(myIndex)
-                        ids.add(targetIndex, movedId)
+                        ids.add(commitTarget, movedId)
                         store.reorderPlacementGroup(item.placement, ids)
                         Haptics.confirm(holder)
                         if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else rebuildPages()
                         syncWidgetEditBar()
                     }
-                    dragging = false
                     true
                 }
                 else -> false
@@ -1230,28 +1573,36 @@ class MainActivity : AppCompatActivity() {
         }
 
         actions.addView(barBtn("${item.effectiveCols}×${item.effectiveRows} ↘", tint = palette.accent) {
-            val (nextC, nextR) = cycleWidgetDimensions(item)
-            store.upsertWidget(
-                item.copy(
-                    spanCols = nextC,
-                    spanRows = nextR,
-                    span = WidgetSpan.fromDimensions(nextC, nextR)
+            widgetEditBar?.visibility = View.GONE
+            sheetHost.showWidgetSizePickerSheet(
+                store = store,
+                renderer = renderer,
+                item = item,
+                onDismiss = {
+                    if (editingWidgetId != null) widgetEditBar?.visibility = View.VISIBLE
+                }
+            ) { nextC, nextR ->
+                store.upsertWidget(
+                    item.copy(
+                        spanCols = nextC,
+                        spanRows = nextR,
+                        span = WidgetSpan.fromDimensions(nextC, nextR)
+                    )
                 )
-            )
-            if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else rebuildPages()
-            syncWidgetEditBar()
+                if (item.placement == WidgetPlacement.MINI) refreshHomePageOnly() else rebuildPages()
+                syncWidgetEditBar()
+            }
         })
-        actions.addView(barBtn("меню") {
-            editingWidgetId = null
-            pendingDeleteWidgetId = null
-            syncWidgetEditBar()
+        actions.addView(barBtn(L10n.editMenu) {
+            clearWidgetEditMode()
             openWidgetStudio(item)
         })
         val isConfirmDel = pendingDeleteWidgetId == item.id
         actions.addView(
-            barBtn(if (isConfirmDel) "точно?" else "✕", tint = 0xFFD92B2B.toInt()) {
+            barBtn(if (isConfirmDel) L10n.confirmShort else "✕", tint = 0xFFD92B2B.toInt()) {
                 if (pendingDeleteWidgetId == item.id) {
                     if (item.kind == WidgetKind.SYSTEM_WIDGET && item.appWidgetId >= 0) {
+                        renderer.releaseSystemWidget(item.appWidgetId)
                         runCatching { appWidgetHost.deleteAppWidgetId(item.appWidgetId) }
                     }
                     store.deleteWidget(item.id)
@@ -1281,6 +1632,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openCommandMenu(initialTab: Int = 0) {
+        clearWidgetEditMode()
         sheetHost.showSettingsHub(
             store = store,
             aiClient = aiClient,
@@ -1294,26 +1646,29 @@ class MainActivity : AppCompatActivity() {
             onPickFont = ::launchFontPicker,
             onPickTextFile = ::launchTextFilePicker,
             onPickSystemWidget = ::launchSystemWidgetPicker,
-            onDeleteSystemWidget = { id -> runCatching { appWidgetHost.deleteAppWidgetId(id) } },
+            onDeleteSystemWidget = { id ->
+                renderer.releaseSystemWidget(id)
+                runCatching { appWidgetHost.deleteAppWidgetId(id) }
+            },
             onExportHtml = ::exportHtmlFile,
             onExportBackup = ::exportBackup,
             onImportBackup = ::importBackup,
             onModeChanged = { rebuildPages() },
             onWallpaperChanged = { applyWallpaper(); applyFullscreen(); rebuildPages() },
-            onScrimChanged = { alpha -> wallpaperScrim.alpha = alpha },
+            onScrimChanged = { opacity ->
+                val pal = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), store.getAppearance().copy(overlayOpacity = opacity))
+                appDrawer.setBackgroundColor(pal.sheetBg)
+                widgetEditBar?.setBackgroundColor(pal.sheetBg)
+            },
             onAppearanceChanged = {
                 val appCfg = store.getAppearance()
-                val prevLang = L10n.currentCode()
                 L10n.apply(appCfg.language)
                 Haptics.strength = appCfg.hapticStrength
                 iconManager.invalidateCache()
                 applyFullscreen()
                 syncBackdropBlur()
+                applyDrawerTheme(appCfg)
                 rebuildPages()
-                if (L10n.currentCode() != prevLang && sheetHost.isOpen) {
-                    sheetHost.dismiss()
-                    openCommandMenu(initialTab = 5)
-                }
             },
             onWidgetsChanged = { applyAppTransforms(rawApps); rebuildPages() },
             onRelaunchOnboarding = { launchOnboarding() },
@@ -1340,7 +1695,10 @@ class MainActivity : AppCompatActivity() {
             onSaved = { rebuildPages() },
             defaultPlacement = defaultPlacement,
             onPickSystemWidget = ::launchSystemWidgetPicker,
-            onDeleteSystemWidget = { id -> runCatching { appWidgetHost.deleteAppWidgetId(id) } }
+            onDeleteSystemWidget = { id ->
+                renderer.releaseSystemWidget(id)
+                runCatching { appWidgetHost.deleteAppWidgetId(id) }
+            }
         )
     }
 
@@ -1387,6 +1745,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPageSelected(position: Int) {
+                if (editingWidgetId != null) clearWidgetEditMode()
                 updatePageIndicator(position)
             }
         })
@@ -1456,6 +1815,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshHomePageOnly() {
         val adapter = pagesAdapter
         val appearance = store.getAppearance()
+        cachedSwipeDownAction = appearance.swipeDownAction
         val allWidgets = store.getWidgets()
         val miniWidgets = takeMiniWidgetsWithinSlots(allWidgets, appearance.miniWidgetLimit.coerceIn(2, 6))
         val boardWidgets = allWidgets.filter { it.placement == WidgetPlacement.BOARD }
@@ -1475,6 +1835,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun rebuildPages(jumpToLast: Boolean = false) {
+        clearActiveDropIndicator()
+        isDraggingWidget = false
+        viewPager.isUserInputEnabled = true
         renderer.destroyWebViews(viewPager)
         val appearance = store.getAppearance()
         cachedScrollDirection = appearance.scrollDirection
@@ -1510,6 +1873,7 @@ class MainActivity : AppCompatActivity() {
         if (targetPage > 0) {
             viewPager.setCurrentItem(targetPage, jumpToLast)
         }
+        updatePageIndicator(targetPage)
     }
 
     private fun formatPinnedLabel(
@@ -1532,10 +1896,11 @@ class MainActivity : AppCompatActivity() {
     private fun refreshPinnedBadgesInPlace() {
         val appearance = store.getAppearance()
         val palette = WallpaperThemeEngine.resolvePalette(this, store.getWallpaperConfig(), appearance)
-        pinnedLabelViews.forEach { (pkg, triple) ->
-            val (tv, baseLabel, isWork) = triple
-            val formatted = formatPinnedLabel(baseLabel, pkg, appearance.notificationBadgeStyle, appearance.homeAlignment)
-            tv.text = if (isWork) Ds.withWorkBadge(this, formatted, palette.inkPrimary) else formatted
+        pinnedLabelViews.forEach { (pkg, entries) ->
+            entries.forEach { (tv, baseLabel, isWork) ->
+                val formatted = formatPinnedLabel(baseLabel, pkg, appearance.notificationBadgeStyle, appearance.homeAlignment)
+                tv.text = if (isWork) Ds.withWorkBadge(this, formatted, palette.inkPrimary) else formatted
+            }
         }
     }
 
@@ -1611,6 +1976,7 @@ class MainActivity : AppCompatActivity() {
         Ds.applyLabel(btnClearSearch, appearance, palette.sheetInkMuted, 14f)
         btnCloseDrawer.text = L10n.close
         Ds.applyLabel(btnCloseDrawer, appearance, palette.sheetInkSecondary, 13f)
+        drawerHint.text = L10n.drawerHint
         Ds.applyMicro(drawerHint, appearance, palette.sheetInkMuted)
 
         scrubberPreview.background = GradientDrawable().apply {
@@ -1631,7 +1997,7 @@ class MainActivity : AppCompatActivity() {
                 scrubberPreview.visibility = View.VISIBLE
                 val parentH = (scrubberPreview.parent as? View)?.height ?: 0
                 if (parentH > 0) {
-                    val previewH = scrubberPreview.height.takeIf { it > 0 } ?: dp(64)
+                    val previewH = scrubberPreview.height.takeIf { it > 0 } ?: dp(56)
                     val targetY = ((relY * parentH) - previewH / 2f)
                         .coerceIn(dp(8).toFloat(), (parentH - previewH - dp(8)).toFloat().coerceAtLeast(dp(8).toFloat()))
                     scrubberPreview.y = targetY
@@ -1668,7 +2034,7 @@ class MainActivity : AppCompatActivity() {
                 Haptics.confirm(appListView)
                 val cm = getSystemService(ClipboardManager::class.java)
                 cm?.setPrimaryClip(ClipData.newPlainText("Apertura Calc", result))
-                Toast.makeText(this, "скопировано: $result", Toast.LENGTH_SHORT).show()
+                MetroNotice.show("${L10n.copied}: $result")
             },
             onClickAskAi = { query ->
                 Haptics.confirm(appListView)
@@ -1712,7 +2078,7 @@ class MainActivity : AppCompatActivity() {
                 val query = s?.toString() ?: ""
                 val hasQuery = query.isNotBlank()
                 btnClearSearch.visibility = if (hasQuery) View.VISIBLE else View.GONE
-                alphabetScrubber.visibility = if (hasQuery) View.GONE else View.VISIBLE
+                alphabetScrubber.visibility = if (!hasQuery && alphabetScrubber.hasEnoughLetters) View.VISIBLE else View.GONE
 
                 val appCfg = store.getAppearance()
                 val pal = WallpaperThemeEngine.resolvePalette(this@MainActivity, store.getWallpaperConfig(), appCfg)
@@ -1720,7 +2086,7 @@ class MainActivity : AppCompatActivity() {
                 if (appCfg.autoLaunchSingle && hasQuery && matchedApps.size == 1) {
                     val only = matchedApps.first()
                     toggleDrawer(false)
-                    appRepo.launch(only.packageName, only.activityName, only.userSerial)
+                    launchAppEntry(only)
                 }
             }
             override fun afterTextChanged(s: Editable?) {}
@@ -1731,7 +2097,7 @@ class MainActivity : AppCompatActivity() {
                 val firstApp = currentDrawerRows.firstOrNull { it is DrawerRow.App } as? DrawerRow.App
                 if (firstApp != null) {
                     toggleDrawer(false)
-                    appRepo.launch(firstApp.entry.packageName, firstApp.entry.activityName, firstApp.entry.userSerial)
+                    launchAppEntry(firstApp.entry)
                 } else {
                     val q = searchInput.text.toString().trim()
                     if (q.isNotEmpty()) {
@@ -1747,8 +2113,12 @@ class MainActivity : AppCompatActivity() {
     private fun toggleDrawer(open: Boolean, forceKeyboard: Boolean = false) {
         if (drawerOpen == open) return
         drawerOpen = open
+        drawerSpring?.cancel()
+        drawerSpring = null
+        appDrawer.animate().setListener(null).withEndAction(null).cancel()
         val height = resources.displayMetrics.heightPixels.toFloat()
         if (open) {
+            clearWidgetEditMode()
             Haptics.tick(viewPager)
             syncBackdropBlur()
             searchInput.setText("")
@@ -1760,7 +2130,7 @@ class MainActivity : AppCompatActivity() {
             appDrawer.translationY = height * 0.18f
             appDrawer.alpha = 0f
             appDrawer.animate().alpha(1f).setDuration(180).start()
-            SpringAnimation(appDrawer, DynamicAnimation.TRANSLATION_Y, 0f).apply {
+            drawerSpring = SpringAnimation(appDrawer, DynamicAnimation.TRANSLATION_Y, 0f).apply {
                 spring = SpringForce(0f)
                     .setStiffness(SpringForce.STIFFNESS_LOW)
                     .setDampingRatio(SpringForce.DAMPING_RATIO_NO_BOUNCY)
@@ -1781,7 +2151,9 @@ class MainActivity : AppCompatActivity() {
                 .alpha(0f)
                 .translationY(height * 0.14f)
                 .setDuration(160)
-                .withEndAction { appDrawer.visibility = View.GONE }
+                .withEndAction {
+                    if (!drawerOpen) appDrawer.visibility = View.GONE
+                }
                 .start()
         }
     }
@@ -1810,7 +2182,7 @@ class MainActivity : AppCompatActivity() {
             override fun onDown(e: MotionEvent): Boolean = true
 
             override fun onSingleTapUp(e: MotionEvent): Boolean {
-                if (editingWidgetId != null) {
+                if (editingWidgetId != null || editingPinnedKey != null) {
                     clearWidgetEditMode()
                     return true
                 }
@@ -1818,11 +2190,13 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onLongPress(e: MotionEvent) {
+                if (editingWidgetId != null || editingPinnedKey != null) return
                 Haptics.longPress(root)
                 openCommandMenu()
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (editingWidgetId != null || editingPinnedKey != null) return true
                 if (appearance.doubleTapAction != DoubleTapAction.NONE) {
                     Haptics.tick(root)
                     handleDoubleTap(appearance)
@@ -1845,12 +2219,19 @@ class MainActivity : AppCompatActivity() {
             val totalUnits = miniWidgets.sumOf { it.slotUnits }
             val needsTallerCard = appearance.surfaceStyle != SurfaceStyle.BORDERLESS ||
                 miniWidgets.any { it.kind == WidgetKind.PHOTO || it.kind == WidgetKind.HTML_CUSTOM }
-            val unitHeight = when {
+            val gap = dp(4)
+            val placements = packGridDimensions(miniWidgets.map { it.effectiveCols to it.effectiveRows }, cols)
+            val totalGridRows = (placements.maxOfOrNull { it.row + it.rowSpan } ?: 1).coerceAtLeast(1)
+            val usableH = (resources.displayMetrics.heightPixels - safeTopPx - safeBottomPx - dp(40)).coerceAtLeast(dp(300))
+            val maxGridH = (usableH * 0.50f).toInt()
+            val desiredUnitH = when {
                 totalUnits >= 12 -> dp(if (needsTallerCard) 46 else 40)
                 else -> dp(if (needsTallerCard) 56 else 48)
             }
-            val gap = dp(4)
-            val placements = packGridDimensions(miniWidgets.map { it.effectiveCols to it.effectiveRows }, cols)
+            val unitHeight = minOf(
+                desiredUnitH,
+                ((maxGridH - gap * 2 * totalGridRows) / totalGridRows).coerceAtLeast(dp(30))
+            )
 
             miniWidgets.forEachIndexed { idx, item ->
                 val slot = placements[idx]
@@ -1888,11 +2269,25 @@ class MainActivity : AppCompatActivity() {
         val pinnedSet = store.getPinnedPackages()
         val cachedLabels = store.getPinnedLabelCache()
         val aliases = store.getAppAliases()
+        val storedShortcuts = store.getPinnedShortcuts()
         val pinnedApps: List<AppEntry> = pinnedSet.mapNotNull { key ->
             visibleApps.firstOrNull { it.key == key || it.packageName == key }
-                ?: (aliases[key] ?: cachedLabels[key])?.let { lbl ->
-                    val (pkg, serial) = AppEntry.parseKey(key)
-                    AppEntry(lbl, pkg, "", userSerial = serial, isWorkProfile = serial != 0L)
+                ?: if (key.startsWith("shortcut:")) {
+                    storedShortcuts.firstOrNull { it.key == key }?.let { sc ->
+                        AppEntry(
+                            label = aliases[key] ?: sc.label,
+                            packageName = sc.packageName,
+                            activityName = "",
+                            userSerial = sc.userSerial,
+                            isWorkProfile = sc.userSerial != 0L,
+                            shortcutId = sc.id
+                        )
+                    }
+                } else {
+                    (aliases[key] ?: cachedLabels[key])?.let { lbl ->
+                        val (pkg, serial) = AppEntry.parseKey(key)
+                        AppEntry(lbl, pkg, "", userSerial = serial, isWorkProfile = serial != 0L)
+                    }
                 }
         }
 
@@ -1932,7 +2327,8 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
             }
-            pinnedLabelViews[app.packageName] = Triple(tv, app.label, app.isWorkProfile)
+            pinnedLabelViews.getOrPut(app.packageName) { mutableListOf() }
+                .add(Triple(tv, app.label, app.isWorkProfile))
             return tv
         }
 
@@ -1946,6 +2342,14 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(4), dp(6), dp(4), dp(6))
             if (!palette.isLightBackdrop) {
                 setShadowLayer(8f, 0f, 1.5f, 0x66000000)
+            }
+            FolderIconLibrary.createDrawable(this@MainActivity, folder.icon, homeIconTint, 20)?.let { icon ->
+                compoundDrawablePadding = dp(10)
+                if (appearance.appIconPosition == dev.qualbyy.drdlauncher.data.AppIconPosition.RIGHT) {
+                    setCompoundDrawablesRelative(null, null, icon, null)
+                } else {
+                    setCompoundDrawablesRelative(icon, null, null, null)
+                }
             }
             attachTextPress(nudge = appearance.homeAlignment == HomeAlignment.LEFT && appearance.pinnedColumns == 1)
             setOnClickListener {
@@ -1969,17 +2373,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (pinnedSet.isEmpty() && folders.isEmpty()) {
-            val downHint = if (appearance.swipeDownAction == SwipeDownAction.NOTIFICATIONS) "шторка" else "меню"
+            val downHint = if (appearance.swipeDownAction == SwipeDownAction.NOTIFICATIONS) L10n.homeHintShade else L10n.homeHintMenu
             pinnedBox.addView(TextView(this).apply {
-                text = if (isVerticalPaging) "→ приложения  ·  ← меню  ·  2× ai" else "↑ приложения  ·  ↓ $downHint  ·  2× ai"
+                text = if (isVerticalPaging) "→ ${L10n.homeHintApps}  ·  ← $downHint  ·  2× ai" else "↑ ${L10n.homeHintApps}  ·  ↓ $downHint  ·  2× ai"
                 Ds.applyMicro(this, appearance, palette.inkMuted)
                 gravity = alignGravity
             })
         } else {
-            val itemViews = buildList<View> {
-                folders.forEach { add(createFolderView(it)) }
-                pinnedApps.forEach { add(createPinnedAppView(it)) }
-            }
+            val isReorderingPinned = editingPinnedKey != null
             if (appearance.pinnedColumns == 2) {
                 val pinnedGrid = GridLayout(this).apply {
                     columnCount = 2
@@ -1987,6 +2388,18 @@ class MainActivity : AppCompatActivity() {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     )
+                }
+                val folderCount = folders.size
+                val itemViews = buildList<View> {
+                    folders.forEach { add(createFolderView(it)) }
+                    pinnedApps.forEachIndexed { pIdx, app ->
+                        val raw = createPinnedAppView(app)
+                        add(
+                            if (isReorderingPinned) {
+                                wrapPinnedDragOverlay(raw, app, pinnedGrid, pinnedApps, pIdx, folderCount, palette)
+                            } else raw
+                        )
+                    }
                 }
                 itemViews.forEachIndexed { idx, v ->
                     val params = GridLayout.LayoutParams(
@@ -1996,12 +2409,26 @@ class MainActivity : AppCompatActivity() {
                         width = 0
                         height = ViewGroup.LayoutParams.WRAP_CONTENT
                         marginEnd = if (idx % 2 == 0) dp(8) else 0
+                        bottomMargin = if (isReorderingPinned) dp(4) else 0
                     }
                     pinnedGrid.addView(v, params)
                 }
                 pinnedBox.addView(pinnedGrid)
             } else {
-                itemViews.forEach { pinnedBox.addView(it) }
+                val folderCount = folders.size
+                folders.forEach { pinnedBox.addView(createFolderView(it)) }
+                pinnedApps.forEachIndexed { pIdx, app ->
+                    val raw = createPinnedAppView(app)
+                    val v = if (isReorderingPinned) {
+                        wrapPinnedDragOverlay(raw, app, pinnedBox, pinnedApps, pIdx, folderCount, palette).apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(4) }
+                        }
+                    } else raw
+                    pinnedBox.addView(v)
+                }
             }
         }
 
@@ -2021,6 +2448,9 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (isDraggingWidget || editingWidgetId != null) {
+                    return super.dispatchTouchEvent(ev)
+                }
                 val canScroll = canScrollVertically(1) || canScrollVertically(-1)
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -2066,7 +2496,77 @@ class MainActivity : AppCompatActivity() {
             )
         }
         root.addView(pinnedScroll)
-        return root
+
+        val pageFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            addView(
+                root,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+
+        if (editingWidgetId == null && editingPinnedKey == null) {
+            val settingsBtn = buildSubtleHomeSettingsButton(palette)
+            pageFrame.addView(
+                settingsBtn,
+                FrameLayout.LayoutParams(dp(44), dp(44), Gravity.BOTTOM or Gravity.END).apply {
+                    marginEnd = dp(10)
+                    bottomMargin = safeBottomPx + dp(6)
+                }
+            )
+        }
+        return pageFrame
+    }
+
+    private fun buildSubtleHomeSettingsButton(palette: ResolvedPalette): View {
+        val iconSize = dp(16)
+        val iconView = object : View(this) {
+            private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = palette.inkPrimary
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = dp(1).coerceAtLeast(2).toFloat()
+                strokeCap = android.graphics.Paint.Cap.SQUARE
+            }
+            override fun onDraw(canvas: android.graphics.Canvas) {
+                val w = width.toFloat()
+                val h = height.toFloat()
+                val cx = w / 2f
+                val cy = h / 2f
+                val half = iconSize / 2f
+                val left = cx - half
+                val right = cx + half
+                val y1 = cy - half * 0.62f
+                val y2 = cy
+                val y3 = cy + half * 0.62f
+                // Three minimalist horizontal slider lines with subtle notches
+                canvas.drawLine(left, y1, right, y1, paint)
+                canvas.drawLine(left, y2, right, y2, paint)
+                canvas.drawLine(left, y3, right, y3, paint)
+                val r = half * 0.22f
+                paint.style = android.graphics.Paint.Style.FILL
+                canvas.drawRect(left + iconSize * 0.22f - r, y1 - r, left + iconSize * 0.22f + r, y1 + r, paint)
+                canvas.drawRect(left + iconSize * 0.72f - r, y2 - r, left + iconSize * 0.72f + r, y2 + r, paint)
+                canvas.drawRect(left + iconSize * 0.38f - r, y3 - r, left + iconSize * 0.38f + r, y3 + r, paint)
+                paint.style = android.graphics.Paint.Style.STROKE
+            }
+        }.apply {
+            alpha = 0.24f
+            contentDescription = L10n.settings
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                Haptics.tick(it)
+                openCommandMenu()
+            }
+        }
+        return iconView
     }
 
     /** Dedicated clean scrollable widget board page for WidgetPlacement.BOARD items. */
@@ -2081,6 +2581,9 @@ class MainActivity : AppCompatActivity() {
             private var downY = 0f
 
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (isDraggingWidget || editingWidgetId != null) {
+                    return super.dispatchTouchEvent(ev)
+                }
                 val canScroll = canScrollVertically(1) || canScrollVertically(-1)
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -2316,7 +2819,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 is DrawerRow.Calc -> {
                     tv.setCompoundDrawablesRelative(null, null, null, null)
-                    tv.text = "= ${row.result}   (тап — копировать)"
+                    tv.text = "= ${row.result}   (${L10n.calcTapCopy})"
                     Ds.applyTitle(tv, appearance, cachedAccentColor, 20f)
                     tv.minHeight = Ds.dp(ctx, Ds.TOUCH_MIN_DP)
                     tv.setPadding(0, Ds.dp(ctx, 6), 0, Ds.dp(ctx, 10))

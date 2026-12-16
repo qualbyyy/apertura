@@ -21,6 +21,7 @@ class AlphabetScrubberView @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     private var letters: List<Char> = emptyList()
+    val hasEnoughLetters: Boolean get() = letters.size >= 4
     private var activeIndex: Int = -1
     private var touchRelIndex: Float = -1f
     private var onLetterSelected: ((Char, Float) -> Unit)? = null
